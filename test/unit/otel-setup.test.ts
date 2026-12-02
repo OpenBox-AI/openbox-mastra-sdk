@@ -881,7 +881,7 @@ describe("setupOpenBoxOpenTelemetry", () => {
       },
       async () => {
         await context.with(trace.setSpan(context.active(), rootSpan), async () => {
-          requestHook?.(dbSpan as never, {
+          requestHook?.(dbSpan, {
             connection: {
               database: "crypto",
               host: "127.0.0.1",
@@ -891,7 +891,7 @@ describe("setupOpenBoxOpenTelemetry", () => {
               text: "select * from coins where id = $1"
             }
           });
-          responseHook?.(dbSpan as never);
+          responseHook?.(dbSpan);
         });
       }
     );

@@ -38,7 +38,7 @@ function buildMastraAdapterRuntime(fakeCore: FakeCore): OpenBoxRuntime {
     // FakeCore the base runtime's own internal client uses, so both sides of
     // the adapter seam (evaluate via base's client, approval-poll via
     // Mastra's client) observe the same scripted backend.
-    fetch: fakeCore.fetchImpl as unknown as typeof fetch
+    fetch: fakeCore.fetchImpl
   });
   const adapter = new MastraFrameworkAdapter({
     approvalWaitOptions: {

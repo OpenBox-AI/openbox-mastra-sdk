@@ -182,7 +182,7 @@ export class OpenBoxClient {
       });
     }
     // Base checks expiry before recording raw; keep Mastra's passthrough shape.
-    return result ? (result.raw as ApprovalPollResponse) : null;
+    return result ? result.raw : null;
   }
 
   async #waitForRetry(attempt: number): Promise<void> {
