@@ -120,12 +120,12 @@ export class GovernanceVerdictResponse {
   public static fromObject(
     data: GovernanceVerdictResponseWire
   ): GovernanceVerdictResponse {
-    const base = EvaluationResult.fromDict(data as Record<string, unknown>);
+    const base = EvaluationResult.fromDict(data);
     const guardrailsResult = base.guardrails
       ? new GuardrailsCheckResult({
           inputType: base.guardrails.inputType,
           rawLogs: base.guardrails.rawLogs ?? undefined,
-          reasons: base.guardrails.reasons as GuardrailReason[],
+          reasons: base.guardrails.reasons,
           redactedInput: base.guardrails.redactedInput,
           validationPassed: base.guardrails.validationPassed
         })

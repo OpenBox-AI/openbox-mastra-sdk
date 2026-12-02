@@ -341,7 +341,7 @@ describe("wrapAgent", () => {
         code: "OK"
       },
       traceId: "22222222222222222222222222222222"
-    } as Record<string, unknown>);
+    });
 
     const agent = wrapAgent(
       new Agent({
@@ -2150,7 +2150,7 @@ describe("wrapAgent", () => {
       },
       {
         OPENBOX_MAX_EVALUATE_PAYLOAD_BYTES: "300"
-      } as NodeJS.ProcessEnv
+      }
     );
     const client = new OpenBoxClient({
       apiKey: config.apiKey,

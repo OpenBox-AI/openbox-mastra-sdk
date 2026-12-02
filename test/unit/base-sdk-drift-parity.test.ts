@@ -91,7 +91,7 @@ describe("approval decision vocabulary drift parity vs base SDK", () => {
     "Mastra's parseApprovalDecision agrees with base's ApprovalResult.fromDict for %j",
     input => {
       const baseVerdict = ApprovalResult.fromDict(
-        input as Record<string, unknown>
+        input
       ).verdict;
       const mastraVerdict = parseApprovalDecision(input);
 

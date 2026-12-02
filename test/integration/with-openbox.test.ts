@@ -280,7 +280,7 @@ describe("withOpenBox", () => {
                 suspend: vi.fn(async () => undefined),
                 toolCallId: "agent-tool-call"
               }
-            } as never
+            }
           )
         : undefined;
     const agentResult = await dynamicAgent.generate("hello", {
