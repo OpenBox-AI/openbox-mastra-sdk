@@ -16,6 +16,7 @@ import {
 } from "../governance/approval-registry.js";
 import { getOpenBoxExecutionContext } from "../governance/context.js";
 import { OpenBoxSpanProcessor } from "../span/index.js";
+import { llmProviderFromUrl } from "./llm-provider-url.js";
 import {
   ApprovalPendingError,
   ContractError,
@@ -2848,25 +2849,7 @@ function toTelemetryModelId(modelId: string | undefined): string | undefined {
 }
 
 function inferProviderFromUrl(url: string | undefined): string | undefined {
-  if (!url) {
-    return undefined;
-  }
-
-  const normalized = url.toLowerCase();
-
-  if (normalized.includes("api.openai.com")) {
-    return "openai";
-  }
-
-  if (normalized.includes("api.anthropic.com")) {
-    return "anthropic";
-  }
-
-  if (normalized.includes("generativelanguage.googleapis.com")) {
-    return "google";
-  }
-
-  return undefined;
+  return llmProviderFromUrl(url);
 }
 
 function inferProviderFromModelId(

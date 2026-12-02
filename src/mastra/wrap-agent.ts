@@ -27,6 +27,7 @@ import {
   WorkflowEventType,
   WorkflowSpanBuffer
 } from "../types/index.js";
+import { isLlmProviderUrl, llmProviderFromUrl } from "../otel/llm-provider-url.js";
 import type { WrapToolOptions } from "./wrap-tool.js";
 
 const OPENBOX_WRAPPED_AGENT = Symbol.for("openbox.mastra.wrapAgent");
@@ -1808,16 +1809,13 @@ function resolveProviderUrl(modelInfo: {
       continue;
     }
 
-    if (url.includes("api.openai.com")) {
-      return "https://api.openai.com/v1/responses";
-    }
-
-    if (url.includes("api.anthropic.com")) {
-      return "https://api.anthropic.com/v1/messages";
-    }
-
-    if (url.includes("generativelanguage.googleapis.com")) {
-      return "https://generativelanguage.googleapis.com/v1beta/models";
+    switch (llmProviderFromUrl(url)) {
+      case "openai":
+        return "https://api.openai.com/v1/responses";
+      case "anthropic":
+        return "https://api.anthropic.com/v1/messages";
+      case "google":
+        return "https://generativelanguage.googleapis.com/v1beta/models";
     }
   }
 
@@ -1915,14 +1913,6 @@ function getStringField(
   return undefined;
 }
 
-function isLlmProviderUrl(url: string): boolean {
-  return (
-    url.includes("api.openai.com") ||
-    url.includes("api.anthropic.com") ||
-    url.includes("generativelanguage.googleapis.com")
-  );
-}
-
 function resolveWorkflowModelInfo(
   output: unknown,
   fallbackModelInfo: AgentModelInfo,
@@ -1991,21 +1981,7 @@ function extractModelInfoFromSpans(
 }
 
 function inferProviderFromUrl(url: string): string | undefined {
-  const normalized = url.toLowerCase();
-
-  if (normalized.includes("api.openai.com")) {
-    return "openai";
-  }
-
-  if (normalized.includes("api.anthropic.com")) {
-    return "anthropic";
-  }
-
-  if (normalized.includes("generativelanguage.googleapis.com")) {
-    return "google";
-  }
-
-  return undefined;
+  return llmProviderFromUrl(url);
 }
 
 function normalizeHexId(
@@ -2456,9 +2432,7 @@ function isCompletedLlmAlignmentSpan(span: Record<string, unknown>): boolean {
 
   if (
     httpMethod === "POST" &&
-    (httpUrl.includes("api.openai.com") ||
-      httpUrl.includes("api.anthropic.com") ||
-      httpUrl.includes("generativelanguage.googleapis.com"))
+    isLlmProviderUrl(httpUrl)
   ) {
     return true;
   }
