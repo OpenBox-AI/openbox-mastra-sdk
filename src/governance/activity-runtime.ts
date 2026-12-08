@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { ToolExecutionContext } from "@mastra/core/tools";
 
-import type { OpenBoxClient } from "../client/index.js";
+import { isCoreRefusal, type OpenBoxClient } from "../client/index.js";
 import {
   resolveOpenBoxMultiAgentSessionId,
   type OpenBoxConfig
@@ -808,7 +808,7 @@ async function evaluateActivityEvent(
     // silently bypass governance. Mirrors base SDK's `isFailClosedCondition`
     // (runtime/hook-evaluator-types.ts). ACTIVITY_COMPLETED (isGatingEvent=
     // false) fires after the operation already ran — telemetry only, nothing
-    // left to gate — and keeps swallowing every error exactly as before.
+    // left to gate — and follows onApiError; a fail-open is logged at ERROR.
     if (isGatingEvent && isFailClosedGovernanceError(error)) {
       throw error;
     }
@@ -822,6 +822,11 @@ async function evaluateActivityEvent(
       });
     }
 
+    console.error(
+      `[openbox-sdk] OpenBox governance unavailable — ${payload.event_type} allowed ` +
+        "without policy evaluation (fail_open): " +
+        (error instanceof Error ? error.message : String(error))
+    );
     return null;
   }
 }
@@ -837,7 +842,8 @@ function isFailClosedGovernanceError(error: unknown): boolean {
   return (
     error instanceof OpenBoxAuthError ||
     error instanceof GovernanceAPIError ||
-    error instanceof ContractError
+    error instanceof ContractError ||
+    isCoreRefusal(error)
   );
 }
 

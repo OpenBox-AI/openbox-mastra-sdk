@@ -11,7 +11,7 @@ import {
   normalizeSpansForGovernance,
   serializeValue
 } from "../governance/activity-runtime.js";
-import { parseApprovalDecision } from "../client/index.js";
+import { isCoreRefusal, parseApprovalDecision } from "../client/index.js";
 import { resolveOpenBoxMultiAgentSessionId } from "../config/index.js";
 import { runWithOpenBoxExecutionContext } from "../governance/context.js";
 import type { GovernanceVerdictResponse } from "../types/index.js";
@@ -2239,8 +2239,10 @@ async function evaluateAgentEvent(
   // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
   // hook-evaluator-types.ts). The agent_output signal and WORKFLOW_COMPLETED/
   // WORKFLOW_FAILED calls (isGatingEvent=false) fire after the run already
-  // finished — telemetry only — and keep swallowing every error exactly as
-  // before.
+  // finished — telemetry only, nothing left to gate — and follow onApiError;
+  // a fail-open is logged at ERROR. A Core refusal (`isCoreRefusal`) is in
+  // the fail-closed set, so it stops every gating event whatever onApiError
+  // says.
   if (isGatingEvent && isFailClosedGovernanceError(resolvedError)) {
     throw resolvedError;
   }
@@ -2267,21 +2269,32 @@ async function evaluateAgentEvent(
     } as GovernanceVerdictResponse;
   }
 
+  if (resolvedError !== null) {
+    console.error(
+      `[openbox-sdk] OpenBox governance unavailable — ${payload.event_type} allowed ` +
+        "without policy evaluation (fail_open): " +
+        (resolvedError instanceof Error
+          ? resolvedError.message
+          : String(resolvedError))
+    );
+  }
+
   return null;
 }
 
 /**
  * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
  * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error is never a network outage and must fail
- * CLOSED regardless of the configured `onApiError` policy — only a genuine
- * connectivity/outage failure may fail open.
+ * governance-API, or contract error, or a Core refusal, is never a network
+ * outage and must fail CLOSED regardless of the configured `onApiError`
+ * policy — only a genuine connectivity/outage failure may fail open.
  */
 function isFailClosedGovernanceError(error: unknown): boolean {
   return (
     error instanceof OpenBoxAuthError ||
     error instanceof GovernanceAPIError ||
-    error instanceof ContractError
+    error instanceof ContractError ||
+    isCoreRefusal(error)
   );
 }
 

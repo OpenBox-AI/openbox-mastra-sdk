@@ -11,7 +11,7 @@ import {
   serializeValue,
   type WorkflowSuspendContext
 } from "../governance/activity-runtime.js";
-import { parseApprovalDecision } from "../client/index.js";
+import { isCoreRefusal, parseApprovalDecision } from "../client/index.js";
 import {
   getOpenBoxExecutionContext,
   mergeOpenBoxEventMetadata,
@@ -536,8 +536,8 @@ async function evaluateWorkflowEvent(
     // re-swallowing them to `null` (= ALLOW) here would silently bypass
     // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
     // hook-evaluator-types.ts). WORKFLOW_COMPLETED/WORKFLOW_FAILED
-    // (isGatingEvent=false) fire after the run already finished — telemetry
-    // only — and keep swallowing every error exactly as before.
+    // (isGatingEvent=false) fire after the run already finished: they follow
+    // onApiError, and a fail-open is logged at ERROR.
     if (isGatingEvent && isFailClosedGovernanceError(error)) {
       throw error;
     }
@@ -562,6 +562,11 @@ async function evaluateWorkflowEvent(
       } as GovernanceVerdictResponse;
     }
 
+    console.error(
+      `[openbox-sdk] OpenBox governance unavailable — ${payload.event_type} allowed ` +
+        "without policy evaluation (fail_open): " +
+        (error instanceof Error ? error.message : String(error))
+    );
     return null;
   }
 }
@@ -577,7 +582,8 @@ function isFailClosedGovernanceError(error: unknown): boolean {
   return (
     error instanceof OpenBoxAuthError ||
     error instanceof GovernanceAPIError ||
-    error instanceof ContractError
+    error instanceof ContractError ||
+    isCoreRefusal(error)
   );
 }
 

@@ -6,6 +6,7 @@ import {
   ApprovalPendingError,
   ApprovalRejectedError,
   GovernanceHaltError,
+  GovernanceRefusalError,
   MastraFrameworkAdapter,
   OpenBoxClient,
   OpenBoxSpanProcessor,
@@ -266,6 +267,32 @@ describe("agent entry: REQUIRE_APPROVAL on the user_input SignalReceived", () =>
     expect(generate).not.toHaveBeenCalled();
     expect(polls(core)).toHaveLength(0);
   });
+
+  it("ends the wait on a refused approval poll instead of polling on", async () => {
+    const {
+      agent,
+      generate,
+      server: core
+    } = await governedAgent({
+      evaluate: onUserInput({ verdict: "require_approval" }),
+      approval: () => ({
+        body: {
+          code: 402,
+          message: "evaluation limit reached",
+          refusal: true,
+          refusal_reason: "EVALUATION_CAP_REACHED"
+        },
+        statusCode: 402
+      })
+    });
+
+    await expect(
+      agent.generate("look up c-1", { runId: "run-poll-refused" })
+    ).rejects.toBeInstanceOf(GovernanceRefusalError);
+
+    expect(generate).not.toHaveBeenCalled();
+    expect(polls(core)).toHaveLength(1);
+  });
 });
 
 describe("agent entry: a stop closes the run with WorkflowFailed", () => {
@@ -312,6 +339,62 @@ describe("agent entry: a stop closes the run with WorkflowFailed", () => {
       "WorkflowFailed"
     );
   });
+});
+
+describe("agent entry: Core refusals and outages", () => {
+  it.each([
+    [
+      402,
+      {
+        code: 402,
+        message: "evaluation limit reached (1000/1000 this month).",
+        refusal: true,
+        refusal_reason: "EVALUATION_CAP_REACHED",
+        error: "quota_exceeded",
+        current: 1000,
+        limit: 1000,
+        upgrade_url: "https://platform.openbox.ai/billing"
+      }
+    ],
+    [
+      503,
+      {
+        code: 503,
+        message: "licence check failed",
+        refusal: true,
+        refusal_reason: "LICENSE_INVALID"
+      }
+    ]
+  ])(
+    "blocks on a %s refusal under fail_open, without a retry",
+    async (statusCode, body) => {
+      const {
+        agent,
+        generate,
+        server: core
+      } = await governedAgent({
+        evaluate: () => ({ body, statusCode })
+      });
+
+      const run = agent.generate("hello", {
+        runId: `run-refused-${statusCode}`
+      });
+
+      await expect(run).rejects.toBeInstanceOf(GovernanceRefusalError);
+      await run.catch((error: GovernanceRefusalError) => {
+        expect(error.httpStatus).toBe(statusCode);
+        expect(error.refusalReason).toBe(body.refusal_reason);
+        expect(error.message).toContain(body.message);
+        expect(error.upgradeUrl).toBe(
+          (body as { upgrade_url?: string }).upgrade_url ?? null
+        );
+      });
+      expect(generate).not.toHaveBeenCalled();
+      expect(
+        evaluated(core).filter((e) => e.event_type === "WorkflowStarted")
+      ).toHaveLength(1);
+    }
+  );
 });
 
 describe("agent_output: REQUIRE_APPROVAL after the output exists", () => {

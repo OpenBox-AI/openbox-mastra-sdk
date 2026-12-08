@@ -1,9 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { OpenBoxClient as BaseOpenBoxClient } from "@openbox-ai/openbox-sdk/client";
 import type { JsonValue } from "@openbox-ai/openbox-sdk";
 import type { OpenBoxConfig as BaseOpenBoxConfig } from "@openbox-ai/openbox-sdk/config";
 
 import {
   GovernanceAPIError,
+  GovernanceBlockedError,
+  GovernanceRefusalError,
   GovernanceVerdictResponse,
   OpenBoxAuthError,
   Verdict
@@ -84,13 +88,39 @@ export class OpenBoxClient {
     this.timeoutSeconds = this.config.timeoutSeconds;
     const transport = options.fetch ?? globalThis.fetch;
     this.#client = BaseOpenBoxClient.fromConfig(this.config, {
-      fetchImpl: (input, init) => {
+      fetchImpl: async (input, init) => {
         // Retain Mastra's JSON content type for unsigned Core requests. The
         // base SDK's token exchange already sets its form content type.
         const headers = new Headers(init?.headers);
         if (!headers.has("Content-Type"))
           headers.set("Content-Type", "application/json");
-        return transport(input, { ...init, headers });
+        const call = coreCalls.getStore();
+        if (!call || !isGovernanceRequest(input)) {
+          return transport(input, { ...init, headers });
+        }
+        // An evaluate retry only gets what is left of the call's timeout.
+        const signal =
+          call.deadline === undefined
+            ? init?.signal
+            : AbortSignal.any([
+                ...(init?.signal ? [init.signal] : []),
+                AbortSignal.timeout(
+                  Math.max(1, Math.floor(call.deadline - performance.now()))
+                )
+              ]);
+        const response = await transport(input, {
+          ...init,
+          headers,
+          ...(signal ? { signal } : {})
+        });
+        // The base SDK only sees a status; read Core's refusal body here.
+        if (response.status !== 200) {
+          call.refusal = refusalFromBody(
+            response.status,
+            await readJsonBody(response.clone())
+          );
+        }
+        return response;
       }
     });
   }
@@ -123,39 +153,54 @@ export class OpenBoxClient {
         summarizeEvaluatePayload(normalized)
       );
     }
+    // Core's refusal contract: a refusal (401/402/403 or `refusal: true`)
+    // always throws and is never retried, whatever `onApiError` says. An
+    // outage is retried, but only inside the timeout: the first attempt gets
+    // all of it, a retry only what a fast failure left. Then `onApiError`.
+    const deadline = performance.now() + this.timeoutSeconds * 1000;
     for (let attempt = 0; ; attempt += 1) {
+      const call: CoreCall = { deadline };
+      let result: Awaited<ReturnType<BaseOpenBoxClient["evaluate"]>>;
       try {
-        const result = await this.#client.evaluate(normalized as JsonValue);
-        // Keep Mastra's null-on-outage API. Retry by making a new base call so
-        // each attempt prepares its own identity proof; never replay auth errors.
-        // Only a locally synthesized outage result has no raw response. A
-        // server verdict (including BLOCK) must survive its fallback flag.
-        if (result.fallbackUsed && Object.keys(result.raw).length === 0) {
-          if (
-            attempt < this.evaluateMaxRetries &&
-            isRetryableOutage(result.reason ?? "")
-          ) {
-            await this.#waitForRetry(attempt);
-            continue;
-          }
-          return null;
-        }
-        if (this.#debugEnabled) {
-          console.info("[openbox-sdk] evaluate.response", {
-            event_type: normalized.event_type,
-            verdict: result.verdict,
-            action: result.action
-          });
-        }
-        return GovernanceVerdictResponse.fromObject(result.raw);
+        result = await coreCalls.run(call, () =>
+          this.#client.evaluate(normalized as JsonValue)
+        );
       } catch (error) {
+        if (call.refusal) throw refusalError(call.refusal, error);
         if (
-          attempt >= this.evaluateMaxRetries ||
-          !isRetryableEvaluateError(error)
+          isRetryableEvaluateError(error) &&
+          (await this.#retryWithinBudget(attempt, deadline))
         )
-          throw error;
-        await this.#waitForRetry(attempt);
+          continue;
+        throw error;
       }
+      const refusal = call.refusal ?? refusalFromBody(200, result.raw);
+      if (refusal) throw refusalError(refusal);
+      // Keep Mastra's null-on-outage API. Retry by making a new base call so
+      // each attempt prepares its own identity proof; never replay auth errors.
+      // Only a locally synthesized outage result has no raw response. A
+      // server verdict (including BLOCK) must survive its fallback flag.
+      if (result.fallbackUsed && Object.keys(result.raw).length === 0) {
+        const reason = result.reason ?? "Governance API unavailable";
+        if (
+          isRetryableOutage(reason) &&
+          (await this.#retryWithinBudget(attempt, deadline))
+        )
+          continue;
+        console.error(
+          "[openbox-sdk] OpenBox governance unavailable — action allowed without " +
+            `policy evaluation (${this.onApiError}): ${reason}`
+        );
+        return null;
+      }
+      if (this.#debugEnabled) {
+        console.info("[openbox-sdk] evaluate.response", {
+          event_type: normalized.event_type,
+          verdict: result.verdict,
+          action: result.action
+        });
+      }
+      return GovernanceVerdictResponse.fromObject(result.raw);
     }
   }
 
@@ -169,11 +214,23 @@ export class OpenBoxClient {
         workflow_id: payload.workflowId
       });
     }
-    const result = await this.#client.pollApproval(
-      payload.workflowId,
-      payload.runId,
-      payload.activityId
-    );
+    const call: CoreCall = {};
+    let result: Awaited<ReturnType<BaseOpenBoxClient["pollApproval"]>>;
+    try {
+      result = await coreCalls.run(call, () =>
+        this.#client.pollApproval(
+          payload.workflowId,
+          payload.runId,
+          payload.activityId
+        )
+      );
+    } catch (error) {
+      if (call.refusal) throw refusalError(call.refusal, error);
+      throw error;
+    }
+    // A refused poll is not "still pending": end the wait.
+    const refusal = call.refusal ?? refusalFromBody(200, result?.raw);
+    if (refusal) throw refusalError(refusal);
     if (this.#debugEnabled) {
       console.info("[openbox-sdk] approval.response", {
         action: result?.action,
@@ -185,8 +242,15 @@ export class OpenBoxClient {
     return result ? result.raw : null;
   }
 
-  async #waitForRetry(attempt: number): Promise<void> {
+  /** Wait before an outage retry; false when no retry or budget is left. */
+  async #retryWithinBudget(attempt: number, deadline: number): Promise<boolean> {
     const waitMs = this.evaluateRetryBaseDelayMs * 2 ** attempt;
+    if (
+      attempt >= this.evaluateMaxRetries ||
+      deadline - performance.now() <= waitMs
+    ) {
+      return false;
+    }
     if (this.#debugEnabled) {
       console.warn("[openbox-sdk] evaluate.retry", {
         attempt: attempt + 1,
@@ -194,6 +258,7 @@ export class OpenBoxClient {
       });
     }
     await delay(waitMs);
+    return true;
   }
 
   public identityMetadata(): ReturnType<BaseOpenBoxClient["identityMetadata"]> {
@@ -530,6 +595,94 @@ function summarizeSpans(spans: unknown): {
       );
     })
   };
+}
+
+/** Per-call state shared between `evaluate`/`pollApproval` and the transport. */
+interface CoreCall {
+  /** `performance.now()` by which every evaluate attempt must finish. */
+  deadline?: number;
+  /** Set when Core refused the call. */
+  refusal?: CoreRefusal | undefined;
+}
+
+interface CoreRefusal {
+  status: number;
+  message: string;
+  refusalReason: string | null;
+  upgradeUrl: string | null;
+}
+
+const coreCalls = new AsyncLocalStorage<CoreCall>();
+const REFUSAL_STATUSES = new Set([401, 402, 403]);
+// 401/403 errors the base SDK threw and Core's refusal contract covers.
+const refusedAuthErrors = new WeakSet<object>();
+
+/**
+ * True for a deliberate Core refusal (HTTP 401/402/403 or `refusal: true`).
+ * Callers treat it like `fail_closed`, whatever `onApiError` says.
+ */
+export function isCoreRefusal(error: unknown): boolean {
+  return (
+    error instanceof GovernanceBlockedError ||
+    (typeof error === "object" && error !== null && refusedAuthErrors.has(error))
+  );
+}
+
+function isGovernanceRequest(input: Parameters<typeof fetch>[0]): boolean {
+  const url = input instanceof Request ? input.url : String(input);
+  return /\/governance\/(evaluate|approval)$/.test(new URL(url).pathname);
+}
+
+/**
+ * A refusal is status 401/402/403 or `refusal: true` (which wins over the
+ * status). Lenient: a missing or non-JSON body still refuses on the status.
+ */
+function refusalFromBody(status: number, body: unknown): CoreRefusal | undefined {
+  const record =
+    typeof body === "object" && body !== null
+      ? (body as Record<string, unknown>)
+      : {};
+  if (record.refusal !== true && !REFUSAL_STATUSES.has(status)) return undefined;
+  const text = (key: string): string | null => {
+    const value = record[key];
+    return typeof value === "string" && value ? value : null;
+  };
+  return {
+    status,
+    message: text("message") ?? `HTTP ${status}`,
+    refusalReason: text("refusal_reason"),
+    upgradeUrl: text("upgrade_url")
+  };
+}
+
+async function readJsonBody(response: Response): Promise<unknown> {
+  try {
+    return JSON.parse(await response.text()) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The error a refusal throws. A 401/403 keeps the base SDK's auth error, which
+ * callers catch by class (the base already logged it at ERROR); anything else
+ * becomes `GovernanceRefusalError` with Core's message and reason.
+ */
+function refusalError(refusal: CoreRefusal, cause?: unknown): Error {
+  if (cause instanceof Error && (refusal.status === 401 || refusal.status === 403)) {
+    refusedAuthErrors.add(cause);
+    return cause;
+  }
+  const error = new GovernanceRefusalError(refusal.message, {
+    httpStatus: refusal.status,
+    refusalReason: refusal.refusalReason,
+    upgradeUrl: refusal.upgradeUrl,
+    cause
+  });
+  console.error(
+    `[openbox-sdk] ${error.message} Blocking regardless of onApiError; not retried.`
+  );
+  return error;
 }
 
 function isRetryableEvaluateError(error: unknown): boolean {

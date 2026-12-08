@@ -9,7 +9,11 @@ import type {
 } from "@opentelemetry/instrumentation";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
-import type { OpenBoxApiErrorPolicy, OpenBoxClient } from "../client/index.js";
+import {
+  isCoreRefusal,
+  type OpenBoxApiErrorPolicy,
+  type OpenBoxClient
+} from "../client/index.js";
 import {
   getPendingApproval,
   isActivityApproved
@@ -1543,16 +1547,22 @@ async function evaluateHookGovernance(
     verdict = await hookGovernance.client.evaluate(payload);
   } catch (error) {
     // Completed hooks are telemetry only; an enforcing hook must propagate
-    // auth/contract failures even under fail_open.
+    // auth/contract failures and Core refusals even under fail_open.
     if (
       input.stage === "started" &&
       (error instanceof OpenBoxAuthError ||
         error instanceof GovernanceAPIError ||
-        error instanceof ContractError)
+        error instanceof ContractError ||
+        isCoreRefusal(error))
     ) {
       throw error;
     }
     if (hookGovernance.onApiError === "fail_open") {
+      console.error(
+        "[openbox-sdk] OpenBox governance unavailable — hook allowed without " +
+          "policy evaluation (fail_open): " +
+          (error instanceof Error ? error.message : String(error))
+      );
       return;
     }
 
