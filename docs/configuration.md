@@ -201,12 +201,25 @@ If you skip `agent_output`, you also suppress the main signal path used for agen
 
 ## `onApiError`
 
-`onApiError` controls ordinary Core network/5xx outages. Authentication and
-workload-acquisition errors always throw at enforcing gates, including approval
-polling, under either policy. A rejected workload request is never replayed; its
-token is invalidated and the next operation must acquire a fresh one. v3
-redirects and non-retryable 4xx contract errors also always throw. Completion
-telemetry remains best effort and cannot reopen a blocked gate.
+`onApiError` controls ordinary Core outages (timeouts, network errors, 5xx)
+and request errors (other 4xx). Authentication and workload-acquisition errors
+always throw at enforcing gates, including approval polling, under either
+policy. A rejected workload request is never replayed; its token is invalidated
+and the next operation must acquire a fresh one. v3 redirects and non-retryable
+4xx contract errors also always throw. Completion telemetry remains best effort
+and cannot reopen a blocked gate.
+
+A deliberate Core refusal (HTTP 401, 402 or 403, or a body with
+`refusal: true`, for example `EVALUATION_CAP_REACHED`) is not an outage. It
+blocks every enforcing gate under either policy, is never retried, and ends an
+approval wait. A 402 or `refusal: true` raises `GovernanceRefusalError` with
+Core's message, `refusalReason`, `httpStatus` and `upgradeUrl`; a 401/403 keeps
+the base SDK's auth error class.
+
+Outages are retried up to `evaluateMaxRetries` times, but only inside
+`governanceTimeout`: the first attempt gets the whole timeout, and a retry only
+gets what a fast failure (a reset, a 5xx) left of it. A request error (other
+4xx) is not retried.
 
 ### `fail_open`
 
@@ -217,6 +230,7 @@ Behavior:
 - retryable OpenBox failures are retried first
 - once retries are exhausted, execution usually continues
 - no live verdict is enforced for the failed request
+- every fail-open is logged at ERROR (`OpenBox governance unavailable — ... allowed without policy evaluation (fail_open): ...`)
 
 ### `fail_closed`
 
@@ -242,6 +256,7 @@ When `hitlEnabled` is `false`:
 
 - the SDK does not run approval suspension or inline approval polling
 - verdict handling still occurs, but approval-specific runtime behavior is disabled
+- a `require_approval` on a wrapped agent's entry (`WorkflowStarted`, `user_input`, `resume`) stops the agent with `ApprovalPendingError` instead of running it
 
 ## Telemetry Options For Manual Wiring
 

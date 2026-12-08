@@ -129,20 +129,43 @@ While polling approval status:
 
 ## Output-Time Approval
 
-Approval is not limited to `ActivityStarted`.
-
-If `ActivityCompleted` returns `require_approval`, the SDK can:
-
-- suspend the workflow after execution and before returning output
-- or poll inline when no workflow suspension context exists
-
-This is useful when policy wants to review actual output, not just the requested action.
+If `ActivityCompleted` returns `require_approval`, the activity has already
+run, so the approval can no longer gate it. The SDK logs a warning and returns
+the output without waiting. Match the rule on `ActivityStarted` to gate the
+activity.
 
 ## Agents And Approval
 
-Wrapped agents also participate in approval handling through their workflow-like lifecycle.
+A wrapped agent enforces its entry verdicts in order, before it calls a model
+or a tool: `WorkflowStarted`, then the `user_input` signal (on
+`generate()`/`stream()`), or the `resume` signal (on
+`resumeGenerate()`/`resumeStream()`).
 
-Because agent runs emit `user_input`, `resume`, and `agent_output`, approval state can be resumed consistently across retries or resume calls.
+- `block` or `halt` throws `GovernanceHaltError`.
+- `require_approval` waits in place with the inline approval polling described
+  above. Nothing runs while the approval is pending. An approval continues the
+  same run; the event is not sent again, so no second approval is requested.
+  A rejection throws `ApprovalRejectedError`, an expiry `ApprovalExpiredError`,
+  and the agent never runs.
+- With `hitlEnabled: false` the agent does not run and `ApprovalPendingError`
+  is thrown.
+
+Each entry event carries its own `activity_id`, which is what the approval poll
+looks up.
+
+A run stopped at its entry is closed with a best-effort `WorkflowFailed`, so the
+session ends (`blocked` after a BLOCK) instead of staying `pending`. A failed
+close is logged and never replaces the original error.
+
+### `agent_output` and approvals
+
+The `agent_output` signal is sent after the agent produced its output. A
+`require_approval` verdict on it can no longer gate anything: the SDK logs a
+warning, keeps the output and does not wait or keep any pending approval state.
+Core still records that approval. A policy on `SignalReceived` that should gate
+the run must match `signal_name` `user_input` (or `resume`); a rule on
+`signal_args` alone also matches `agent_output`, whose arguments repeat the
+prompt as `goal`.
 
 ## Runtime Errors You Should Expect
 
@@ -153,6 +176,7 @@ Because agent runs emit `user_input`, `resume`, and `agent_output`, approval sta
 | `ApprovalPendingError` | approval is still pending or inline polling timed out |
 | `ApprovalRejectedError` | approval explicitly rejected the activity |
 | `ApprovalExpiredError` | approval expired before resolution |
+| `GovernanceRefusalError` | OpenBox Core refused the request (HTTP 402 or `refusal: true`, e.g. evaluation quota reached); blocks under either `onApiError` policy |
 
 ## Production Recommendations
 

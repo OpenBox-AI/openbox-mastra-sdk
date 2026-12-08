@@ -5,6 +5,34 @@ All notable changes to `@openbox-ai/openbox-mastra-sdk` are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A wrapped agent now enforces every entry verdict, in order, before it calls a
+  model or a tool: `WorkflowStarted`, then the `user_input` signal (and the
+  `resume` signal on resume). `require_approval` waits for the decision in
+  place; approval continues the same run without re-sending the event, and
+  rejection or expiry throws `ApprovalRejectedError` / `ApprovalExpiredError`.
+  Before, these verdicts were ignored and the agent ran while the approval was
+  pending (PROD-1247). With `hitlEnabled: false` the agent does not run and
+  `ApprovalPendingError` is thrown. Entry events now carry an `activity_id` so
+  their approval can be polled.
+- A run stopped at its entry (BLOCK, HALT, a rejected or expired approval, a
+  refusal) is closed with a best-effort `WorkflowFailed`, so Core ends the
+  session (`blocked` after a BLOCK) instead of leaving it `pending`. A failed
+  close never replaces the stop (PROD-1248).
+- `require_approval` on the `agent_output` signal is logged at WARN and the
+  output is kept: the output already exists, so the approval gates nothing.
+- A deliberate Core refusal (HTTP 401, 402 or 403, or `refusal: true`) blocks
+  every gating event whatever `onApiError` says, is never retried, and ends an
+  approval wait. A 402 used to fail open. A 402 or `refusal: true` raises the
+  new `GovernanceRefusalError` (Core's message, `refusalReason`, `httpStatus`,
+  `upgradeUrl`); a 401/403 keeps the base SDK's auth error class (PROD-926).
+- Evaluate outage retries stay inside `governanceTimeout`: the first attempt
+  gets all of it, a retry only what a fast failure left. Before, each retry got
+  a fresh full timeout. Every fail-open is now logged at ERROR (PROD-293).
+
 ## [2.0.0] - 2026-11-17
 
 ### Breaking
