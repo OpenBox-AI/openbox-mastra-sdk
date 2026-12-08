@@ -28,6 +28,7 @@ import {
   WorkflowSpanBuffer
 } from "../types/index.js";
 import { isLlmProviderUrl, llmProviderFromUrl } from "../otel/llm-provider-url.js";
+import { MastraFrameworkAdapter } from "./framework-adapter.js";
 import type { WrapToolOptions } from "./wrap-tool.js";
 
 const OPENBOX_WRAPPED_AGENT = Symbol.for("openbox.mastra.wrapAgent");
@@ -395,14 +396,15 @@ async function executeAgentLifecycle<T>({
     OPENBOX_AGENT_RUN_GOALS.set(runId, effectiveGoal);
   }
 
-  if (
-    phase === "start" &&
-    !options.config.skipWorkflowTypes.has(workflowType) &&
-    options.config.sendStartEvent
-  ) {
-    const verdict = await evaluateAgentEvent(
-      options,
-      {
+  // The entry verdicts are enforced in order, before the agent calls a model
+  // or a tool. A run stopped here is closed with WorkflowFailed.
+  try {
+    if (
+      phase === "start" &&
+      !options.config.skipWorkflowTypes.has(workflowType) &&
+      options.config.sendStartEvent
+    ) {
+      await enforceAgentEntryEvent(options, {
         event_type: WorkflowEventType.WORKFLOW_STARTED,
         ...(effectiveGoal ? { goal: effectiveGoal } : {}),
         run_id: runId,
@@ -413,28 +415,16 @@ async function executeAgentLifecycle<T>({
           effectiveGoal
         ),
         workflow_type: workflowType
-      },
-      undefined,
-      undefined,
-      true
-    );
-
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      throw new GovernanceHaltError(
-        verdict.reason ?? "Agent blocked by governance"
-      );
+      });
     }
-  }
 
-  if (
-    phase === "start" &&
-    messages !== undefined &&
-    !options.config.skipWorkflowTypes.has(workflowType) &&
-    !options.config.skipSignals.has(AGENT_INPUT_SIGNAL_NAME)
-  ) {
-    const verdict = await evaluateAgentEvent(
-      options,
-      {
+    if (
+      phase === "start" &&
+      messages !== undefined &&
+      !options.config.skipWorkflowTypes.has(workflowType) &&
+      !options.config.skipSignals.has(AGENT_INPUT_SIGNAL_NAME)
+    ) {
+      await enforceAgentEntryEvent(options, {
         event_type: WorkflowEventType.SIGNAL_RECEIVED,
         ...(effectiveGoal ? { goal: effectiveGoal } : {}),
         run_id: runId,
@@ -443,17 +433,18 @@ async function executeAgentLifecycle<T>({
         task_queue: "mastra",
         workflow_id: workflowId,
         workflow_type: workflowType
-      },
-      undefined,
-      undefined,
-      true
-    );
-
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      throw new GovernanceHaltError(
-        verdict.reason ?? "Agent blocked by governance"
-      );
+      });
     }
+  } catch (error) {
+    await closeStoppedAgentRun(
+      options,
+      runId,
+      workflowId,
+      workflowType,
+      error,
+      effectiveGoal
+    );
+    throw error;
   }
 
   ensureAgentSpanBuffer(options, runId, workflowId, workflowType);
@@ -569,9 +560,8 @@ async function handleAgentResume(
     !options.config.skipWorkflowTypes.has(workflowType) &&
     !options.config.skipSignals.has("resume")
   ) {
-    const verdict = await evaluateAgentEvent(
-      options,
-      {
+    try {
+      await enforceAgentEntryEvent(options, {
         event_type: WorkflowEventType.SIGNAL_RECEIVED,
         ...(effectiveGoal ? { goal: effectiveGoal } : {}),
         run_id: runId,
@@ -583,16 +573,20 @@ async function handleAgentResume(
         task_queue: "mastra",
         workflow_id: workflowId,
         workflow_type: workflowType
-      },
-      undefined,
-      undefined,
-      true
-    );
-
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      throw new GovernanceHaltError(
-        verdict.reason ?? "Agent blocked by governance"
-      );
+      });
+    } catch (error) {
+      // A still-pending approval may be resumed again later: keep the run open.
+      if (!(error instanceof ApprovalPendingError)) {
+        await closeStoppedAgentRun(
+          options,
+          runId,
+          workflowId,
+          workflowType,
+          error,
+          effectiveGoal
+        );
+      }
+      throw error;
     }
   }
 
@@ -658,7 +652,7 @@ async function finalizeAgentSuccess(
     return;
   }
   try {
-    await emitAgentOutputSignal(
+    const outputVerdict = await emitAgentOutputSignal(
       options,
       runId,
       workflowId,
@@ -666,6 +660,19 @@ async function finalizeAgentSuccess(
       output,
       agentGoal
     );
+
+    if (Verdict.requiresApproval(outputVerdict?.verdict ?? Verdict.ALLOW)) {
+      // The output already exists: an approval can no longer gate this run,
+      // and waiting would only stall it. Log it and keep the output, as
+      // ActivityCompleted does. The SDK keeps no pending approval for it.
+      console.warn(
+        `[openbox-sdk] REQUIRE_APPROVAL returned for the ${AGENT_OUTPUT_SIGNAL_NAME} signal ` +
+          `of agent ${workflowType} after the run produced its output; continuing without ` +
+          "waiting, and this approval gates nothing. Match the rule on SignalReceived with " +
+          `signal_name "${AGENT_INPUT_SIGNAL_NAME}" to gate the run before it starts.` +
+          (outputVerdict?.reason ? ` Reason: ${outputVerdict.reason}` : "")
+      );
+    }
 
     const workflowSpans = normalizeSpansForGovernance(
       options.spanProcessor.getBuffer(workflowId, runId)?.spans ?? []
@@ -2046,9 +2053,9 @@ async function emitAgentOutputSignal(
   workflowType: string,
   output: unknown,
   goal: string | undefined
-): Promise<void> {
+): Promise<GovernanceVerdictResponse | null> {
   if (options.config.skipSignals.has(AGENT_OUTPUT_SIGNAL_NAME)) {
-    return;
+    return null;
   }
 
   const signalArgs = serializeAgentOutputSignalArgs(output, goal);
@@ -2075,11 +2082,100 @@ async function emitAgentOutputSignal(
       }
     : outputSignalBasePayload;
 
-  await evaluateAgentEvent(
+  return evaluateAgentEvent(
     options,
     outputSignalPayload,
     outputSignalBasePayload
   );
+}
+
+/**
+ * Send one agent entry event (WorkflowStarted, the `user_input` or `resume`
+ * signal) and enforce its verdict before anything else runs. BLOCK/HALT throw.
+ * REQUIRE_APPROVAL waits here, so no model or tool call happens while the
+ * approval is pending; an approval continues this same run without re-sending
+ * anything, so no second approval is requested. A rejection or expiry throws
+ * `ApprovalRejectedError` / `ApprovalExpiredError`.
+ */
+async function enforceAgentEntryEvent(
+  options: WrapToolOptions,
+  payload: Record<string, unknown> & {
+    event_type: WorkflowEventType;
+    run_id: string;
+    workflow_id: string;
+  }
+): Promise<void> {
+  // Core finds an approval by workflow, run and activity id. A fresh id keeps
+  // this event's approval apart from every other event of the run.
+  const activityId = randomUUID();
+  const verdict = await evaluateAgentEvent(
+    options,
+    { ...payload, activity_id: activityId },
+    undefined,
+    undefined,
+    true
+  );
+
+  if (!verdict) {
+    return;
+  }
+
+  if (Verdict.shouldStop(verdict.verdict)) {
+    throw new GovernanceHaltError(
+      verdict.reason ?? "Agent blocked by governance"
+    );
+  }
+
+  if (!Verdict.requiresApproval(verdict.verdict)) {
+    return;
+  }
+
+  if (!options.config.hitlEnabled) {
+    throw new ApprovalPendingError(
+      `Approval required before agent ${String(payload.workflow_type)} can run, ` +
+        "and hitlEnabled is false, so the SDK does not wait for it" +
+        (verdict.reason ? `: ${verdict.reason}` : "")
+    );
+  }
+
+  await new MastraFrameworkAdapter({ client: options.client }).waitForApproval(
+    payload.workflow_id,
+    payload.run_id,
+    activityId,
+    verdict.reason
+  );
+}
+
+/**
+ * Close a run stopped at its entry with WorkflowFailed, so Core ends the
+ * session (a BLOCK becomes `blocked`) instead of leaving it pending. Best
+ * effort: a failed send is logged and never replaces the stop.
+ */
+async function closeStoppedAgentRun(
+  options: WrapToolOptions,
+  runId: string,
+  workflowId: string,
+  workflowType: string,
+  error: unknown,
+  agentGoal?: string
+): Promise<void> {
+  try {
+    await evaluateAgentEvent(options, {
+      error: serializeError(error),
+      event_type: WorkflowEventType.WORKFLOW_FAILED,
+      ...(agentGoal ? { goal: agentGoal } : {}),
+      run_id: runId,
+      workflow_id: workflowId,
+      workflow_type: workflowType
+    });
+  } catch (closeError) {
+    console.warn(
+      `[openbox-sdk] Could not close the stopped agent run ${runId}: ` +
+        (closeError instanceof Error ? closeError.message : String(closeError))
+    );
+  } finally {
+    clearAgentRunState(runId);
+  }
 }
 
 async function evaluateAgentEvent(
