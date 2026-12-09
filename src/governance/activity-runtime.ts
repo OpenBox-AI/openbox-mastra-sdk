@@ -265,6 +265,17 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
     ) as TInput;
   }
 
+  // With HITL off nothing waits for the approval, so the tool must not run.
+  if (
+    !dependencies.config.hitlEnabled &&
+    Verdict.requiresApproval(startVerdict?.verdict ?? Verdict.ALLOW)
+  ) {
+    throw approvalNotAwaitedError(
+      `tool ${descriptor.activityType}`,
+      startVerdict?.reason
+    );
+  }
+
   if (
     dependencies.config.hitlEnabled &&
     Verdict.requiresApproval(startVerdict?.verdict ?? Verdict.ALLOW)

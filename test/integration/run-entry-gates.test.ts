@@ -311,3 +311,39 @@ describe("standalone tool run", () => {
     ]);
   });
 });
+
+describe("tool approval with hitlEnabled false", () => {
+  it("does not run a tool that gets REQUIRE_APPROVAL on ActivityStarted", async () => {
+    const { core, options } = await governance(
+      {
+        evaluate: (body) =>
+          body.event_type === "ActivityStarted"
+            ? { verdict: "require_approval", reason: "needs review" }
+            : { verdict: "allow" }
+      },
+      { hitlEnabled: false }
+    );
+    const { runs, tool } = standaloneTool(options);
+
+    await expect(
+      tool.execute?.(
+        { id: "r-1" },
+        {
+          workflow: {
+            runId: "run-no-hitl",
+            setState: vi.fn(),
+            state: {},
+            suspend: vi.fn(async () => undefined),
+            workflowId: "wf-no-hitl"
+          }
+        }
+      )
+    ).rejects.toThrow(ApprovalPendingError);
+
+    expect(runs.count).toBe(0);
+    expect(polls(core)).toHaveLength(0);
+    expect(evaluated(core).map((e) => e.event_type)).toEqual([
+      "ActivityStarted"
+    ]);
+  });
+});
