@@ -3,26 +3,20 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 
 import {
-  clearPendingApproval,
-  getPendingApproval,
-  markActivityApproved
-} from "../governance/approval-registry.js";
-import {
+  checkPendingApprovalOnResume,
+  closeStoppedRun,
+  enforceEntryVerdict,
+  enforceResumeEntry,
   normalizeSpansForGovernance,
   serializeValue
 } from "../governance/activity-runtime.js";
-import { parseApprovalDecision } from "../client/index.js";
 import { resolveOpenBoxMultiAgentSessionId } from "../config/index.js";
 import { runWithOpenBoxExecutionContext } from "../governance/context.js";
 import type { GovernanceVerdictResponse } from "../types/index.js";
 import {
-  ApprovalExpiredError,
   ApprovalPendingError,
-  ApprovalRejectedError,
-  ContractError,
   GovernanceAPIError,
   GovernanceHaltError,
-  OpenBoxAuthError,
   Verdict,
   WorkflowEventType,
   WorkflowSpanBuffer
@@ -395,14 +389,15 @@ async function executeAgentLifecycle<T>({
     OPENBOX_AGENT_RUN_GOALS.set(runId, effectiveGoal);
   }
 
-  if (
-    phase === "start" &&
-    !options.config.skipWorkflowTypes.has(workflowType) &&
-    options.config.sendStartEvent
-  ) {
-    const verdict = await evaluateAgentEvent(
-      options,
-      {
+  // The entry verdicts are enforced in order, before the agent calls a model
+  // or a tool. A run stopped here is closed with WorkflowFailed.
+  try {
+    if (
+      phase === "start" &&
+      !options.config.skipWorkflowTypes.has(workflowType) &&
+      options.config.sendStartEvent
+    ) {
+      await enforceAgentEntryEvent(options, {
         event_type: WorkflowEventType.WORKFLOW_STARTED,
         ...(effectiveGoal ? { goal: effectiveGoal } : {}),
         run_id: runId,
@@ -413,28 +408,16 @@ async function executeAgentLifecycle<T>({
           effectiveGoal
         ),
         workflow_type: workflowType
-      },
-      undefined,
-      undefined,
-      true
-    );
-
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      throw new GovernanceHaltError(
-        verdict.reason ?? "Agent blocked by governance"
-      );
+      });
     }
-  }
 
-  if (
-    phase === "start" &&
-    messages !== undefined &&
-    !options.config.skipWorkflowTypes.has(workflowType) &&
-    !options.config.skipSignals.has(AGENT_INPUT_SIGNAL_NAME)
-  ) {
-    const verdict = await evaluateAgentEvent(
-      options,
-      {
+    if (
+      phase === "start" &&
+      messages !== undefined &&
+      !options.config.skipWorkflowTypes.has(workflowType) &&
+      !options.config.skipSignals.has(AGENT_INPUT_SIGNAL_NAME)
+    ) {
+      await enforceAgentEntryEvent(options, {
         event_type: WorkflowEventType.SIGNAL_RECEIVED,
         ...(effectiveGoal ? { goal: effectiveGoal } : {}),
         run_id: runId,
@@ -443,17 +426,18 @@ async function executeAgentLifecycle<T>({
         task_queue: "mastra",
         workflow_id: workflowId,
         workflow_type: workflowType
-      },
-      undefined,
-      undefined,
-      true
-    );
-
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      throw new GovernanceHaltError(
-        verdict.reason ?? "Agent blocked by governance"
-      );
+      });
     }
+  } catch (error) {
+    await closeStoppedAgentRun(
+      options,
+      runId,
+      workflowId,
+      workflowType,
+      error,
+      effectiveGoal
+    );
+    throw error;
   }
 
   ensureAgentSpanBuffer(options, runId, workflowId, workflowType);
@@ -565,82 +549,65 @@ async function handleAgentResume(
     OPENBOX_AGENT_RUN_GOALS.set(runId, effectiveGoal);
   }
 
-  if (
-    !options.config.skipWorkflowTypes.has(workflowType) &&
-    !options.config.skipSignals.has("resume")
-  ) {
-    const verdict = await evaluateAgentEvent(
-      options,
-      {
-        event_type: WorkflowEventType.SIGNAL_RECEIVED,
-        ...(effectiveGoal ? { goal: effectiveGoal } : {}),
-        run_id: runId,
-        signal_args: appendGoalToSignalArgs(
-          serializeValue(resumeData),
-          effectiveGoal
-        ),
-        signal_name: "resume",
-        task_queue: "mastra",
-        workflow_id: workflowId,
-        workflow_type: workflowType
-      },
-      undefined,
-      undefined,
-      true
-    );
+  // Gate the resume before the agent continues: the resume signal (an
+  // approval still pending from an earlier resume is polled again, not asked
+  // for twice), then the tool approval the run suspended on. A run stopped
+  // here is closed with WorkflowFailed; one still waiting for an approval
+  // (`ApprovalPendingError`) stays open so it can be resumed again.
+  try {
+    if (
+      !options.config.skipWorkflowTypes.has(workflowType) &&
+      !options.config.skipSignals.has("resume")
+    ) {
+      const signalArgs = appendGoalToSignalArgs(
+        serializeValue(resumeData),
+        effectiveGoal
+      );
 
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      throw new GovernanceHaltError(
-        verdict.reason ?? "Agent blocked by governance"
+      await enforceResumeEntry(
+        activityId =>
+          evaluateAgentEvent(
+            options,
+            {
+              activity_id: activityId,
+              event_type: WorkflowEventType.SIGNAL_RECEIVED,
+              ...(effectiveGoal ? { goal: effectiveGoal } : {}),
+              run_id: runId,
+              signal_args: signalArgs,
+              signal_name: "resume",
+              task_queue: "mastra",
+              workflow_id: workflowId,
+              workflow_type: workflowType
+            },
+            undefined,
+            undefined,
+            true
+          ),
+        {
+          client: options.client,
+          config: options.config,
+          label: "Agent",
+          runId,
+          signalArgs,
+          workflowId
+        }
       );
     }
+
+    await checkPendingApprovalOnResume(options.client, runId);
+  } catch (error) {
+    if (!(error instanceof ApprovalPendingError)) {
+      await closeStoppedAgentRun(
+        options,
+        runId,
+        workflowId,
+        workflowType,
+        error,
+        effectiveGoal
+      );
+    }
+    throw error;
   }
-
-  const pending = getPendingApproval(runId);
-
-  if (!pending) {
-    return;
-  }
-
-  const approval = await options.client.pollApproval({
-    activityId: pending.activityId,
-    runId: pending.runId,
-    workflowId: pending.workflowId
-  });
-
-  if (!approval) {
-    throw new ApprovalPendingError("Failed to check approval status, retrying...");
-  }
-
-  if (approval.expired) {
-    clearPendingApproval(runId);
-    throw new ApprovalExpiredError(
-      `Approval expired for activity ${pending.activityType}`
-    );
-  }
-
-  // Strict decision parsing at the human-approval trust boundary (base wins —
-  // see migration-notes.md "approval wire format"); unrecognized/garbled
-  // decisions fall through to "still pending" instead of the lenient
-  // evaluate-path parser's unknown-defaults-to-ALLOW behavior.
-  const verdict = parseApprovalDecision(approval);
-
-  if (verdict === Verdict.ALLOW) {
-    markActivityApproved(pending.runId, pending.activityId);
-    clearPendingApproval(runId);
-    return;
-  }
-
-  if (verdict !== null && Verdict.shouldStop(verdict)) {
-    clearPendingApproval(runId);
-    throw new ApprovalRejectedError(
-      `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
-    );
-  }
-
-  throw new ApprovalPendingError(
-    `Awaiting approval for activity ${pending.activityType}`
-  );
 }
 
 async function finalizeAgentSuccess(
@@ -658,7 +625,7 @@ async function finalizeAgentSuccess(
     return;
   }
   try {
-    await emitAgentOutputSignal(
+    const outputVerdict = await emitAgentOutputSignal(
       options,
       runId,
       workflowId,
@@ -666,6 +633,19 @@ async function finalizeAgentSuccess(
       output,
       agentGoal
     );
+
+    if (Verdict.requiresApproval(outputVerdict?.verdict ?? Verdict.ALLOW)) {
+      // The output already exists: an approval can no longer gate this run,
+      // and waiting would only stall it. Log it and keep the output, as
+      // ActivityCompleted does. The SDK keeps no pending approval for it.
+      console.warn(
+        `[openbox-sdk] REQUIRE_APPROVAL returned for the ${AGENT_OUTPUT_SIGNAL_NAME} signal ` +
+          `of agent ${workflowType} after the run produced its output; continuing without ` +
+          "waiting, and this approval gates nothing. Match the rule on SignalReceived with " +
+          `signal_name "${AGENT_INPUT_SIGNAL_NAME}" to gate the run before it starts.` +
+          (outputVerdict?.reason ? ` Reason: ${outputVerdict.reason}` : "")
+      );
+    }
 
     const workflowSpans = normalizeSpansForGovernance(
       options.spanProcessor.getBuffer(workflowId, runId)?.spans ?? []
@@ -2046,9 +2026,9 @@ async function emitAgentOutputSignal(
   workflowType: string,
   output: unknown,
   goal: string | undefined
-): Promise<void> {
+): Promise<GovernanceVerdictResponse | null> {
   if (options.config.skipSignals.has(AGENT_OUTPUT_SIGNAL_NAME)) {
-    return;
+    return null;
   }
 
   const signalArgs = serializeAgentOutputSignalArgs(output, goal);
@@ -2075,11 +2055,79 @@ async function emitAgentOutputSignal(
       }
     : outputSignalBasePayload;
 
-  await evaluateAgentEvent(
+  return evaluateAgentEvent(
     options,
     outputSignalPayload,
     outputSignalBasePayload
   );
+}
+
+/**
+ * Send one agent entry event (WorkflowStarted, the `user_input` or `resume`
+ * signal) and enforce its verdict before anything else runs. BLOCK/HALT throw.
+ * REQUIRE_APPROVAL waits here, so no model or tool call happens while the
+ * approval is pending; an approval continues this same run without re-sending
+ * anything, so no second approval is requested. A rejection or expiry throws
+ * `ApprovalRejectedError` / `ApprovalExpiredError`.
+ */
+async function enforceAgentEntryEvent(
+  options: WrapToolOptions,
+  payload: Record<string, unknown> & {
+    event_type: WorkflowEventType;
+    run_id: string;
+    workflow_id: string;
+  }
+): Promise<void> {
+  // Core finds an approval by workflow, run and activity id. A fresh id keeps
+  // this event's approval apart from every other event of the run.
+  const activityId = randomUUID();
+  const verdict = await evaluateAgentEvent(
+    options,
+    { ...payload, activity_id: activityId },
+    undefined,
+    undefined,
+    true
+  );
+
+  await enforceEntryVerdict(verdict, {
+    activityId,
+    client: options.client,
+    config: options.config,
+    label: "Agent",
+    runId: payload.run_id,
+    workflowId: payload.workflow_id
+  });
+}
+
+/**
+ * Close a run stopped at its entry with WorkflowFailed, so Core ends the
+ * session (a BLOCK becomes `blocked`) instead of leaving it pending. Best
+ * effort: a failed send is logged and never replaces the stop.
+ */
+async function closeStoppedAgentRun(
+  options: WrapToolOptions,
+  runId: string,
+  workflowId: string,
+  workflowType: string,
+  error: unknown,
+  agentGoal?: string
+): Promise<void> {
+  try {
+    await closeStoppedRun(
+      () =>
+        evaluateAgentEvent(options, {
+          error: serializeError(error),
+          event_type: WorkflowEventType.WORKFLOW_FAILED,
+          ...(agentGoal ? { goal: agentGoal } : {}),
+          run_id: runId,
+          workflow_id: workflowId,
+          workflow_type: workflowType
+        }),
+      runId
+    );
+  } finally {
+    clearAgentRunState(runId);
+  }
 }
 
 async function evaluateAgentEvent(
@@ -2102,6 +2150,7 @@ async function evaluateAgentEvent(
     );
   });
   let resolvedError: unknown = null;
+  let failed = false;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -2124,6 +2173,7 @@ async function evaluateAgentEvent(
       continue;
     } catch (error) {
       resolvedError = error;
+      failed = true;
       const hasNext = index < candidates.length - 1;
 
       if (hasNext && isRecoverableGovernanceError(error)) {
@@ -2134,18 +2184,14 @@ async function evaluateAgentEvent(
     }
   }
 
-  // WORKFLOW_STARTED and the user_input/resume SIGNAL_RECEIVED calls (all
-  // isGatingEvent=true) gate the operation — their verdict decides whether
-  // the run proceeds — so they must fail CLOSED on an auth/signing/
-  // governance-API/contract error even under the default fail_open policy:
-  // the client already throws loud on these (never a network outage), so
-  // re-swallowing them to `null` (= ALLOW) here would silently bypass
-  // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
-  // hook-evaluator-types.ts). The agent_output signal and WORKFLOW_COMPLETED/
-  // WORKFLOW_FAILED calls (isGatingEvent=false) fire after the run already
-  // finished — telemetry only — and keep swallowing every error exactly as
-  // before.
-  if (isGatingEvent && isFailClosedGovernanceError(resolvedError)) {
+  // WorkflowStarted and the user_input/resume signals (isGatingEvent=true)
+  // decide whether the run proceeds. Under fail_open the client never throws
+  // for an outage (it returns null), so anything thrown here is a refusal, a
+  // contract violation or a credential failure: it blocks under every policy.
+  // The agent_output signal and WorkflowCompleted/WorkflowFailed
+  // (isGatingEvent=false) fire after the run finished — telemetry only — and
+  // follow onApiError; a fail-open is logged at ERROR.
+  if (isGatingEvent && failed) {
     throw resolvedError;
   }
 
@@ -2171,22 +2217,17 @@ async function evaluateAgentEvent(
     } as GovernanceVerdictResponse;
   }
 
-  return null;
-}
+  if (resolvedError !== null) {
+    console.error(
+      `[openbox-sdk] OpenBox governance unavailable — ${payload.event_type} allowed ` +
+        "without policy evaluation (fail_open): " +
+        (resolvedError instanceof Error
+          ? resolvedError.message
+          : String(resolvedError))
+    );
+  }
 
-/**
- * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
- * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error is never a network outage and must fail
- * CLOSED regardless of the configured `onApiError` policy — only a genuine
- * connectivity/outage failure may fail open.
- */
-function isFailClosedGovernanceError(error: unknown): boolean {
-  return (
-    error instanceof OpenBoxAuthError ||
-    error instanceof GovernanceAPIError ||
-    error instanceof ContractError
-  );
+  return null;
 }
 
 function withMultiAgentSessionId<T extends Record<string, unknown> & {

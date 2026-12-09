@@ -8,6 +8,7 @@ import { Verdict } from "./verdict.js";
 
 export interface GovernanceVerdictResponseInit {
   alignmentScore?: number | undefined;
+  approvalExpirationTime?: string | undefined;
   approvalId?: string | undefined;
   behavioralViolations?: string[] | undefined;
   constraints?: Record<string, unknown>[] | undefined;
@@ -24,6 +25,7 @@ export interface GovernanceVerdictResponseInit {
 type GovernanceVerdictResponseWire = {
   action?: string;
   alignment_score?: number;
+  approval_expiration_time?: string;
   approval_id?: string;
   behavioral_violations?: string[];
   constraints?: Record<string, unknown>[];
@@ -61,6 +63,8 @@ type GovernanceVerdictResponseWire = {
  */
 export class GovernanceVerdictResponse {
   public readonly alignmentScore: number | undefined;
+  /** Core's `approval_expiration_time` on a REQUIRE_APPROVAL verdict. */
+  public readonly approvalExpirationTime: string | undefined;
   public readonly approvalId: string | undefined;
   public readonly behavioralViolations: string[] | undefined;
   public readonly constraints: Record<string, unknown>[] | undefined;
@@ -75,6 +79,7 @@ export class GovernanceVerdictResponse {
 
   public constructor({
     alignmentScore,
+    approvalExpirationTime,
     approvalId,
     behavioralViolations,
     constraints,
@@ -88,6 +93,7 @@ export class GovernanceVerdictResponse {
     verdict
   }: GovernanceVerdictResponseInit) {
     this.alignmentScore = alignmentScore;
+    this.approvalExpirationTime = approvalExpirationTime;
     this.approvalId = approvalId;
     this.behavioralViolations = behavioralViolations;
     this.constraints = constraints;
@@ -133,6 +139,7 @@ export class GovernanceVerdictResponse {
 
     return new GovernanceVerdictResponse({
       alignmentScore: base.alignmentScore ?? undefined,
+      approvalExpirationTime: base.approvalExpirationTime ?? undefined,
       approvalId: base.approvalId ?? undefined,
       behavioralViolations: base.behavioralViolations ?? undefined,
       constraints: base.constraints ?? undefined,

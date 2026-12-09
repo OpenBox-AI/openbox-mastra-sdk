@@ -5,6 +5,82 @@ All notable changes to `@openbox-ai/openbox-mastra-sdk` are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A wrapped agent now enforces every entry verdict, in order, before it calls a
+  model or a tool: `WorkflowStarted`, then the `user_input` signal (and the
+  `resume` signal on resume). `require_approval` waits for the decision in
+  place; approval continues the same run without re-sending the event, and
+  rejection or expiry throws `ApprovalRejectedError` / `ApprovalExpiredError`.
+  Before, these verdicts were ignored and the agent ran while the approval was
+  pending (PROD-1247). With `hitlEnabled: false` the agent does not run and
+  `ApprovalPendingError` is thrown. Entry events now carry an `activity_id` so
+  their approval can be polled.
+- A run stopped at its entry (BLOCK, HALT, a rejected or expired approval, a
+  refusal) is closed with a best-effort `WorkflowFailed`, so Core ends the
+  session (`blocked` after a BLOCK) instead of leaving it `pending`. A failed
+  close never replaces the stop (PROD-1248).
+- Wrapped workflows (`run.start`, `run.stream`, the resume signal) and a tool
+  called on its own (its `WorkflowStarted`) follow the same entry rules: a
+  `require_approval` waits before any step or tool runs, and a run stopped at
+  its entry is closed with `WorkflowFailed` (PROD-1247, PROD-1248).
+- With `hitlEnabled: false`, a tool or step that gets `require_approval` on
+  `ActivityStarted` no longer runs: `ApprovalPendingError` (PROD-1247).
+- The inline approval wait lasts as long as the approval: until Core approves,
+  rejects or expires it, using the verdict's `approval_expiration_time` (new
+  `GovernanceVerdictResponse.approvalExpirationTime`) and any newer one from a
+  poll. Before, it gave up after a fixed 5 minutes while the approval stayed
+  open. If the expiry passes with no answer the approval ends as expired, never
+  allowed. The new `approvalMaxWaitMs` / `OPENBOX_APPROVAL_MAX_WAIT_MS` sets a
+  hard limit that fails closed with `ApprovalPendingError` (still pending); the
+  5-minute cap only applies when Core reports no expiry (PROD-1246).
+- `require_approval` on the `agent_output` signal is logged at WARN and the
+  output is kept: the output already exists, so the approval gates nothing.
+- A deliberate Core refusal (HTTP 401, 402 or 403, or `refusal: true`) blocks
+  every gating event whatever `onApiError` says, is never retried, and ends an
+  approval wait. A 402 used to fail open. A 402 or `refusal: true` raises the
+  new `GovernanceRefusalError` (Core's message, `refusalReason`, `httpStatus`,
+  `upgradeUrl`); a 401/403 keeps the base SDK's auth error class (PROD-926).
+- Evaluate outage retries stay inside `governanceTimeout`: the first attempt
+  gets all of it, counted from its own request so a slow token or bootstrap
+  never shortens it, and a retry only gets what a fast failure left. Before,
+  each retry got a fresh full timeout. Every fail-open is now logged at ERROR
+  (PROD-293). 408, 425 and 429 are no longer retried; they follow `onApiError`
+  like any other 4xx.
+- Every error the client throws at an enforcing gate (agent, workflow and
+  standalone-tool entries, `ActivityStarted`, started hooks) now blocks under
+  either `onApiError` policy. Before, the gates failed closed only on a fixed
+  list of error classes, so an Okta identity bootstrap that failed or was
+  refused (for example 403 `agent_inactive`) let the operation run under the
+  default `fail_open` (PROD-926; pre-existing).
+- A 2xx evaluate answer without a known verdict (`{}`, `null`, `[]`, an unknown
+  or padded verdict name, a body that is not JSON) blocks under every policy
+  and is logged at ERROR. Before, it was read as ALLOW, even under
+  `fail_closed` (PROD-926; pre-existing).
+- An approval decided before its expiry is approved even when the poll that
+  reads it lands after the expiry (PROD-1246).
+- `run.stream()` stopped at its entry no longer leaves an unhandled promise
+  rejection, which crashed Node by default, and `run.resumeStream()` no longer
+  sends `WorkflowStarted` a second time, which asked for its approval twice
+  (PROD-1247; pre-existing).
+- A resume whose approval was still pending when `approvalMaxWaitMs` ran out
+  polls that same approval on the next resume instead of opening a new one
+  (PROD-1247).
+- A tool or step approval found rejected or expired at resume now closes the
+  run with `WorkflowFailed`, for workflows and agents (PROD-1248; pre-existing).
+- Each workflow step execution (every `.foreach` or loop iteration, every
+  retry) has its own `activity_id`. Before, all executions of a step in one run
+  shared `<workflowId>:<stepId>`, and Core replays its stored verdict for a
+  repeated `activity_id`, so a later iteration could get an earlier
+  iteration's verdict. A resumed execution keeps the `activity_id` it suspended
+  with (PROD-1247; pre-existing).
+- A hook-level approval waited for inline now lets the tool run again once a
+  reviewer approves it; before, the tool failed after the approval. Inside an
+  approved activity a hook's `block` or `halt` now blocks; before, every hook
+  verdict there was ignored (PROD-1247; pre-existing).
+
 ## [2.0.0] - 2026-11-17
 
 ### Breaking

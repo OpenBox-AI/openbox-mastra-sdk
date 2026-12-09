@@ -19,9 +19,6 @@ import { OpenBoxSpanProcessor } from "../span/index.js";
 import { llmProviderFromUrl } from "./llm-provider-url.js";
 import {
   ApprovalPendingError,
-  ContractError,
-  GovernanceAPIError,
-  OpenBoxAuthError,
   GovernanceHaltError,
   Verdict,
   WorkflowEventType
@@ -1542,17 +1539,19 @@ async function evaluateHookGovernance(
   try {
     verdict = await hookGovernance.client.evaluate(payload);
   } catch (error) {
-    // Completed hooks are telemetry only; an enforcing hook must propagate
-    // auth/contract failures even under fail_open.
-    if (
-      input.stage === "started" &&
-      (error instanceof OpenBoxAuthError ||
-        error instanceof GovernanceAPIError ||
-        error instanceof ContractError)
-    ) {
+    // A started hook gates the operation. Under fail_open the client never
+    // throws for an outage (it returns null), so anything thrown here is a
+    // refusal, a contract violation or a credential failure: it blocks under
+    // every policy. Completed hooks are telemetry only.
+    if (input.stage === "started") {
       throw error;
     }
     if (hookGovernance.onApiError === "fail_open") {
+      console.error(
+        "[openbox-sdk] OpenBox governance unavailable — hook allowed without " +
+          "policy evaluation (fail_open): " +
+          (error instanceof Error ? error.message : String(error))
+      );
       return;
     }
 
@@ -1571,9 +1570,10 @@ async function evaluateHookGovernance(
     return;
   }
 
-  // Activity already approved by a human should still emit telemetry,
-  // but nested hook verdicts must not trigger another approval/halt path.
-  if (parentActivityApproved) {
+  // Inside an activity a human already approved, a nested REQUIRE_APPROVAL
+  // would ask for the same operation twice: skip it. A BLOCK or HALT from the
+  // hook still blocks.
+  if (parentActivityApproved && Verdict.requiresApproval(verdict.verdict)) {
     return;
   }
 
