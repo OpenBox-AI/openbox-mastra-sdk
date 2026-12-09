@@ -235,13 +235,7 @@ describe("wrapWorkflow", () => {
     let startedCount = 0;
     let executions = 0;
     const server = await startOpenBoxServer({
-      approval(body) {
-        expect(body).toMatchObject({
-          activity_id: "approval-workflow:approve-step",
-          run_id: expect.any(String),
-          workflow_id: "approval-workflow"
-        });
-
+      approval() {
         return { verdict: "allow" };
       },
       evaluate(body) {
@@ -365,6 +359,23 @@ describe("wrapWorkflow", () => {
       "ActivityStarted",
       "ActivityCompleted",
       "WorkflowCompleted"
+    ]);
+    // The resumed execution reuses the activity_id it suspended with (its
+    // approval and Core's stored verdict are filed under it), even though the
+    // step's suspendSchema drops `openbox.activityId`.
+    const started = server.requests
+      .filter(request => request.body.event_type === "ActivityStarted")
+      .map(request => request.body.activity_id);
+    const polled = server.requests
+      .filter(request => request.pathname === "/api/v1/governance/approval")
+      .map(request => request.body);
+    expect(started[0]).toMatch(/^approval-workflow:approve-step:/);
+    expect(started[1]).toBe(started[0]);
+    expect(polled).toEqual([
+      expect.objectContaining({
+        activity_id: started[0],
+        workflow_id: "approval-workflow"
+      })
     ]);
   });
 

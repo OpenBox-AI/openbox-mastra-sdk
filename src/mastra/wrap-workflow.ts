@@ -3,6 +3,7 @@ import type { AnyWorkflow, Step, WorkflowResult } from "@mastra/core/workflows";
 
 import { randomUUID } from "node:crypto";
 
+import { takeSuspendedActivity } from "../governance/approval-registry.js";
 import {
   checkPendingApprovalOnResume,
   closeStoppedRun,
@@ -105,6 +106,7 @@ function wrapStep(step: WorkflowStep, options: WrapToolOptions): void {
       metadata: resolveOpenBoxActivityMetadata(step, params),
       runtimeContext: {
         workflow: {
+          activityId: stepActivityId(params, step.id),
           runId: params.runId,
           setState: params.setState,
           state: params.state,
@@ -120,6 +122,27 @@ function wrapStep(step: WorkflowStep, options: WrapToolOptions): void {
     enumerable: false,
     value: true
   });
+}
+
+/**
+ * The activity_id of one step execution. Every execution (a loop or
+ * `.foreach` iteration, a retry) gets its own: Core replays its stored verdict
+ * for a repeated workflow/run/activity_id, so a shared id would hand one
+ * iteration's verdict to another. The execution that resumes a suspension
+ * reuses the id it suspended with, which its approval is filed under.
+ */
+function stepActivityId(
+  params: { resumeData?: unknown; runId: string; suspendData?: unknown; workflowId: string },
+  stepId: string
+): string {
+  const resuming = params.resumeData !== undefined || params.suspendData !== undefined;
+  const remembered = resuming ? takeSuspendedActivity(params.runId, stepId) : undefined;
+  const suspended = (params.suspendData as { openbox?: { activityId?: unknown } } | undefined)
+    ?.openbox?.activityId;
+
+  return typeof suspended === "string" && suspended
+    ? suspended
+    : (remembered ?? `${params.workflowId}:${stepId}:${randomUUID()}`);
 }
 
 function wrapRun(

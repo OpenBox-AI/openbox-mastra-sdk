@@ -38,3 +38,28 @@ export function isActivityApproved(runId: string, activityId: string): boolean {
 export function clearActivityApproval(runId: string, activityId: string): void {
   approvedActivities.delete(toApprovedActivityKey(runId, activityId));
 }
+
+// The activity id a workflow step suspended with, so the resumed execution of
+// that step reuses it (its approval and Core's stored verdict are keyed by it)
+// when the step's suspendSchema dropped `openbox.activityId`.
+// ponytail: in-process only, one per run and step; a resume in another
+// process with such a schema starts a new id (Core asks again).
+const suspendedActivities = new Map<string, string>();
+
+export function rememberSuspendedActivity(
+  runId: string,
+  stepId: string,
+  activityId: string
+): void {
+  suspendedActivities.set(`${runId}::${stepId}`, activityId);
+}
+
+export function takeSuspendedActivity(
+  runId: string,
+  stepId: string
+): string | undefined {
+  const key = `${runId}::${stepId}`;
+  const activityId = suspendedActivities.get(key);
+  suspendedActivities.delete(key);
+  return activityId;
+}

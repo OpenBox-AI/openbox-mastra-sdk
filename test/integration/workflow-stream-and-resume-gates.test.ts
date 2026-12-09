@@ -232,3 +232,37 @@ describe("run.resume of a suspended step approval", () => {
     });
   });
 });
+
+describe("step activity_id", () => {
+  it("is unique per .foreach iteration, so Core cannot replay one iteration's verdict for another", async () => {
+    const { core, ...options } = await governed({ evaluate: () => ({ verdict: "allow" }) });
+    const pay = createStep({
+      execute: async ({ inputData }) => ({ paid: inputData.amount }),
+      id: "pay-invoice",
+      inputSchema: z.object({ amount: z.number() }),
+      outputSchema: z.object({ paid: z.number() })
+    });
+    const workflow = wrapWorkflow(
+      createWorkflow({
+        id: "pay-all",
+        inputSchema: z.array(z.object({ amount: z.number() })),
+        outputSchema: z.array(z.object({ paid: z.number() }))
+      })
+        .foreach(pay)
+        .commit(),
+      options
+    );
+    const mastra = new Mastra({ storage: new InMemoryStore(), workflows: { payAll: workflow } });
+    const run = await mastra.getWorkflow("payAll").createRun();
+
+    expect((await run.start({ inputData: [{ amount: 5 }, { amount: 50_000 }] })).status).toBe("success");
+
+    const started = evaluated(core).filter((e) => e.event_type === "ActivityStarted");
+    expect(started.map((e) => e.activity_input)).toEqual([{ amount: 5 }, { amount: 50_000 }]);
+    expect(started[0]?.activity_id).not.toBe(started[1]?.activity_id);
+    const completed = evaluated(core).filter((e) => e.event_type === "ActivityCompleted");
+    expect(new Set(completed.map((e) => e.activity_id))).toEqual(
+      new Set(started.map((e) => e.activity_id))
+    );
+  });
+});

@@ -36,10 +36,13 @@ import {
   getPendingApproval,
   isActivityApproved,
   markActivityApproved,
+  rememberSuspendedActivity,
   setPendingApproval
 } from "./approval-registry.js";
 
 export interface WorkflowSuspendContext {
+  /** This step execution's activity_id (unique per execution, reused on resume). */
+  activityId?: string | undefined;
   runId: string;
   setState: (state: unknown) => void | Promise<void>;
   state: unknown;
@@ -308,6 +311,7 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
     const workflowSuspend = runtimeContext.workflow?.suspend;
 
     if (workflowSuspend) {
+      rememberSuspendedActivity(descriptor.runId, type, descriptor.activityId);
       return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
     }
 
@@ -397,7 +401,8 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
           const workflowSuspend = runtimeContext.workflow?.suspend;
 
           if (workflowSuspend) {
-                  return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
+            rememberSuspendedActivity(descriptor.runId, type, descriptor.activityId);
+            return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
           }
 
           const approval = await waitForApprovalInline(
@@ -999,6 +1004,7 @@ function resolveActivityDescriptor(
   const workflowType = activeContext?.workflowType ?? workflowId;
   const activityId =
     runtimeContext.agent?.toolCallId ??
+    runtimeContext.workflow?.activityId ??
     activeContext?.activityId ??
     `${workflowId}:${type}`;
 
