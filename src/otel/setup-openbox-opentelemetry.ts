@@ -1570,9 +1570,10 @@ async function evaluateHookGovernance(
     return;
   }
 
-  // Activity already approved by a human should still emit telemetry,
-  // but nested hook verdicts must not trigger another approval/halt path.
-  if (parentActivityApproved) {
+  // Inside an activity a human already approved, a nested REQUIRE_APPROVAL
+  // would ask for the same operation twice: skip it. A BLOCK or HALT from the
+  // hook still blocks.
+  if (parentActivityApproved && Verdict.requiresApproval(verdict.verdict)) {
     return;
   }
 

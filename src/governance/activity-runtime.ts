@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { ToolExecutionContext } from "@mastra/core/tools";
 
-import type { OpenBoxClient } from "../client/index.js";
+import type { ApprovalPollResponse, OpenBoxClient } from "../client/index.js";
 import {
   resolveOpenBoxMultiAgentSessionId,
   type OpenBoxConfig
@@ -333,8 +333,8 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
       let output: TOutput | undefined;
       const activityStartMs = Date.now();
 
-      try {
-        output = await trace
+      const runActivity = () =>
+        trace
           .getTracer("openbox.mastra")
           .startActiveSpan(`activity.${descriptor.activityType}`, async activeSpan => {
             activeSpan.setAttribute("openbox.workflow_id", descriptor.workflowId);
@@ -353,11 +353,19 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
               activeSpan.end();
             }
           });
-      } catch (caughtError) {
-        if (
-          caughtError instanceof ApprovalPendingError &&
-          dependencies.config.hitlEnabled
-        ) {
+
+      try {
+        try {
+          output = await runActivity();
+        } catch (caughtError) {
+          // A hook inside the activity asked for approval (ApprovalPendingError).
+          if (
+            !(caughtError instanceof ApprovalPendingError) ||
+            !dependencies.config.hitlEnabled
+          ) {
+            throw caughtError;
+          }
+
           const approvalPayload = {
             openbox: {
               activityId: descriptor.activityId,
@@ -387,13 +395,33 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
             return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
           }
 
-          await waitForApprovalInline(
+          const approval = await waitForApprovalInline(
             dependencies,
             descriptor,
             caughtError.message
           );
-        }
 
+          // Run the activity once more only on a decided approval. An allow
+          // without `approval_expiration_time` is the activity's own verdict
+          // (Core looks the approval up by activity_id), not an answer to the
+          // hook's request, so it must not let the operation through.
+          if (typeof approval.approval_expiration_time !== "string") {
+            throw new ApprovalPendingError(
+              `Approval for activity ${descriptor.activityType} was not decided on the ` +
+                "OpenBox platform (the answer carries no approval_expiration_time); " +
+                `failing closed, the operation did not run. ${caughtError.message}`
+            );
+          }
+
+          // Approved: the hook that asked is skipped on the rerun (the activity
+          // is marked approved); a hook BLOCK or HALT still blocks.
+          dependencies.spanProcessor.clearActivityAbort(
+            descriptor.workflowId,
+            descriptor.activityId
+          );
+          output = await runActivity();
+        }
+      } catch (caughtError) {
         error = serializeError(caughtError);
         throw caughtError;
       } finally {
@@ -502,21 +530,8 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
   );
 }
 
-const inflightInlineApprovalWaits = new Map<string, Promise<void>>();
+const inflightInlineApprovalWaits = new Map<string, Promise<ApprovalPollResponse>>();
 
-/**
- * Inline (non-suspending) approval wait, used when the caller has no
- * `workflow.suspend()` available. The actual poll-until-decided loop is
- * `MastraFrameworkAdapter.waitForApproval` (`../mastra/framework-adapter.js`)
- * — base's `FrameworkAdapter` seam, per phase-06 "wire wrappers to base
- * runtime". This wrapper keeps two Mastra-specific concerns the generic
- * adapter does not know about: de-duplicating concurrent waits for the same
- * run+activity, and the approval-registry side effects (mark-approved /
- * clear-pending), timed identically to the pre-migration implementation —
- * `clearPendingApproval` fires on resolution (allow) and on a terminal
- * rejection/expiry, but deliberately NOT on a timeout (`ApprovalPendingError`)
- * so a still-outstanding approval remains discoverable by a future resume.
- */
 /**
  * Enforce the verdict of a run's entry event (WorkflowStarted, or the signal
  * that starts or resumes the run) before the run does anything. BLOCK/HALT
@@ -601,25 +616,37 @@ export async function closeStoppedRun(
   }
 }
 
+/**
+ * Inline (non-suspending) approval wait, used when the caller has no
+ * `workflow.suspend()` available. The actual poll-until-decided loop is
+ * `MastraFrameworkAdapter.waitForApproval` (`../mastra/framework-adapter.js`)
+ * — base's `FrameworkAdapter` seam, per phase-06 "wire wrappers to base
+ * runtime". This wrapper keeps two Mastra-specific concerns the generic
+ * adapter does not know about: de-duplicating concurrent waits for the same
+ * run+activity, and the approval-registry side effects (mark-approved /
+ * clear-pending), timed identically to the pre-migration implementation —
+ * `clearPendingApproval` fires on resolution (allow) and on a terminal
+ * rejection/expiry, but deliberately NOT on a timeout (`ApprovalPendingError`)
+ * so a still-outstanding approval remains discoverable by a future resume.
+ */
 async function waitForApprovalInline(
   dependencies: ActivityRuntimeDependencies,
   descriptor: ReturnType<typeof resolveActivityDescriptor>,
   reason: string | undefined,
   expiresAt?: string
-): Promise<void> {
+): Promise<ApprovalPollResponse> {
   const inflightKey = `${descriptor.runId}::${descriptor.activityId}`;
   const existingWait = inflightInlineApprovalWaits.get(inflightKey);
 
   if (existingWait) {
-    await existingWait;
-    return;
+    return existingWait;
   }
 
   const waitPromise = (async () => {
     const adapter = new MastraFrameworkAdapter({ client: dependencies.client });
 
     try {
-      await adapter.waitForApproval(
+      const approval = await adapter.waitForApproval(
         descriptor.workflowId,
         descriptor.runId,
         descriptor.activityId,
@@ -629,6 +656,7 @@ async function waitForApprovalInline(
       );
       markActivityApproved(descriptor.runId, descriptor.activityId);
       clearPendingApproval(descriptor.runId);
+      return approval;
     } catch (error) {
       if (
         error instanceof ApprovalExpiredError ||
@@ -644,7 +672,7 @@ async function waitForApprovalInline(
   inflightInlineApprovalWaits.set(inflightKey, waitPromise);
 
   try {
-    await waitPromise;
+    return await waitPromise;
   } finally {
     inflightInlineApprovalWaits.delete(inflightKey);
   }

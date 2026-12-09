@@ -25,7 +25,11 @@
 import type { ActivityContext, EvaluationResult } from "@openbox-ai/openbox-sdk";
 import type { FrameworkAdapter } from "@openbox-ai/openbox-sdk/adapters";
 
-import { parseApprovalDecision, type OpenBoxClient } from "../client/index.js";
+import {
+  parseApprovalDecision,
+  type ApprovalPollResponse,
+  type OpenBoxClient
+} from "../client/index.js";
 import {
   ApprovalExpiredError,
   ApprovalPendingError,
@@ -116,7 +120,7 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
   }
 
   /**
-   * Poll until Core decides (allow-shaped -> resolve; rejected ->
+   * Poll until Core decides (allow-shaped -> resolve with Core's answer; rejected ->
    * `ApprovalRejectedError`) or the approval expires (`ApprovalExpiredError`).
    * The approval's lifetime is Core's: `expiresAt` (the verdict's
    * `approval_expiration_time`, updated by every poll that carries one). Once
@@ -134,7 +138,7 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
     pendingReason?: string,
     options: MastraApprovalWaitOptions = {},
     expiresAt?: string | null
-  ): Promise<void> {
+  ): Promise<ApprovalPollResponse> {
     const startedAt = Date.now();
     const maxPollIntervalMs = options.maxPollIntervalMs ?? DEFAULT_MAX_POLL_INTERVAL_MS;
     const backoffMultiplier = options.backoffMultiplier ?? DEFAULT_BACKOFF_MULTIPLIER;
@@ -161,15 +165,18 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
         workflowId
       });
 
-      if (approval?.expired) {
-        throw new ApprovalExpiredError(`Approval expired for activity ${activityId}`);
-      }
-
       if (approval) {
         const verdict = parseApprovalDecision(approval);
 
+        // Decision first: an approval granted before its expiry is still
+        // approved when the poll that reads it lands after the expiry (the
+        // base SDK flags `expired` from the local clock alone).
         if (verdict === Verdict.ALLOW) {
-          return;
+          return approval;
+        }
+
+        if (approval.expired) {
+          throw new ApprovalExpiredError(`Approval expired for activity ${activityId}`);
         }
 
         if (verdict !== null && Verdict.shouldStop(verdict)) {
