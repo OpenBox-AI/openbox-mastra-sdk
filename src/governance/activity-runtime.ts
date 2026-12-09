@@ -114,7 +114,7 @@ export async function executeGovernedActivity<TInput, TOutput>(
       await enforceEntryVerdict(startVerdict, {
         activityId,
         client: dependencies.client,
-        hitlEnabled: dependencies.config.hitlEnabled,
+        config: dependencies.config,
         label: "Tool",
         runId: runContext.runId,
         workflowId
@@ -309,7 +309,12 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
       return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
     }
 
-    await waitForApprovalInline(dependencies.client, descriptor, startVerdict?.reason);
+    await waitForApprovalInline(
+      dependencies,
+      descriptor,
+      startVerdict?.reason,
+      startVerdict?.approvalExpirationTime
+    );
   }
 
   return runWithOpenBoxExecutionContext(
@@ -386,7 +391,7 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
           }
 
           await waitForApprovalInline(
-            dependencies.client,
+            dependencies,
             descriptor,
             caughtError.message
           );
@@ -530,7 +535,7 @@ export async function enforceEntryVerdict(
   entry: {
     activityId: string;
     client: OpenBoxClient;
-    hitlEnabled: boolean;
+    config: Pick<OpenBoxConfig, "approvalMaxWaitMs" | "hitlEnabled">;
     /** "Agent", "Workflow" or "Tool", for the error messages. */
     label: string;
     runId: string;
@@ -551,7 +556,7 @@ export async function enforceEntryVerdict(
     return;
   }
 
-  if (!entry.hitlEnabled) {
+  if (!entry.config.hitlEnabled) {
     throw approvalNotAwaitedError(
       `${entry.label.toLowerCase()} ${entry.workflowId}`,
       verdict.reason
@@ -562,7 +567,9 @@ export async function enforceEntryVerdict(
     entry.workflowId,
     entry.runId,
     entry.activityId,
-    verdict.reason
+    verdict.reason,
+    { timeoutMs: entry.config.approvalMaxWaitMs },
+    verdict.approvalExpirationTime
   );
 }
 
@@ -598,9 +605,10 @@ export async function closeStoppedRun(
 }
 
 async function waitForApprovalInline(
-  client: OpenBoxClient,
+  dependencies: ActivityRuntimeDependencies,
   descriptor: ReturnType<typeof resolveActivityDescriptor>,
-  reason: string | undefined
+  reason: string | undefined,
+  expiresAt?: string
 ): Promise<void> {
   const inflightKey = `${descriptor.runId}::${descriptor.activityId}`;
   const existingWait = inflightInlineApprovalWaits.get(inflightKey);
@@ -611,14 +619,16 @@ async function waitForApprovalInline(
   }
 
   const waitPromise = (async () => {
-    const adapter = new MastraFrameworkAdapter({ client });
+    const adapter = new MastraFrameworkAdapter({ client: dependencies.client });
 
     try {
       await adapter.waitForApproval(
         descriptor.workflowId,
         descriptor.runId,
         descriptor.activityId,
-        reason
+        reason,
+        { timeoutMs: dependencies.config.approvalMaxWaitMs },
+        expiresAt
       );
       markActivityApproved(descriptor.runId, descriptor.activityId);
       clearPendingApproval(descriptor.runId);

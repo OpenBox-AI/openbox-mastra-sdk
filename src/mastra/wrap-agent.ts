@@ -2120,7 +2120,7 @@ async function enforceAgentEntryEvent(
   await enforceEntryVerdict(verdict, {
     activityId,
     client: options.client,
-    hitlEnabled: options.config.hitlEnabled,
+    config: options.config,
     label: "Agent",
     runId: payload.run_id,
     workflowId: payload.workflow_id

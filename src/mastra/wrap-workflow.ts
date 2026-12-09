@@ -343,7 +343,7 @@ async function enforceWorkflowStart(context: {
     await enforceEntryVerdict(startVerdict, {
       activityId,
       client: options.client,
-      hitlEnabled: options.config.hitlEnabled,
+      config: options.config,
       label: "Workflow",
       runId: run.runId,
       workflowId: workflow.id
@@ -465,7 +465,7 @@ async function handleResumeSignal(
     await enforceEntryVerdict(verdict, {
       activityId,
       client: options.client,
-      hitlEnabled: options.config.hitlEnabled,
+      config: options.config,
       label: "Workflow",
       runId: run.runId,
       workflowId: workflow.id

@@ -1,8 +1,9 @@
 import { MastraFrameworkAdapter } from "../../src/index.js";
 
 /**
- * Keep the real approval poll loop, with millisecond pauses and a 5 s hard
- * limit, so a test waits milliseconds and can never hang. Call it in
+ * Keep the real approval poll loop, with millisecond pauses and (unless the
+ * caller set one) a 5 s hard limit, so a test waits milliseconds and can
+ * never hang. Call it in
  * `beforeEach`; `vi.restoreAllMocks()` undoes it.
  */
 export function useFastApprovalPolls(): void {
@@ -26,7 +27,7 @@ export function useFastApprovalPolls(): void {
         ...options,
         initialPollIntervalMs: 5,
         maxPollIntervalMs: 10,
-        timeoutMs: 5_000
+        timeoutMs: options?.timeoutMs ?? 5_000
       },
       ...rest
     );
