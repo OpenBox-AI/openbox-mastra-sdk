@@ -51,26 +51,22 @@ const isStartedHook = (body: Record<string, unknown>) =>
 
 describe("an approval granted before its expiry", () => {
   it("is approved when the poll that reads it lands after the expiry", async () => {
-    const startedAt = Date.now();
-    const expiresAt = new Date(startedAt + 300).toISOString();
-    const approvedAt = startedAt + 250; // the reviewer approves 50 ms before expiry
+    // Core answers allow (decided in time) with the approval's expiry, which
+    // has passed by the time this poll reads it; the base SDK then flags it
+    // `expired` from the local clock.
+    const expiresAt = new Date(Date.now() - 1_000).toISOString();
     const { client } = await governance({
-      approval: () =>
-        Date.now() >= approvedAt
-          ? { approval_expiration_time: expiresAt, verdict: "allow" }
-          : { approval_expiration_time: expiresAt, verdict: "require_approval" }
+      approval: () => ({ approval_expiration_time: expiresAt, verdict: "allow" })
     });
 
-    // Polls at 200 ms (pending), then exactly at the 300 ms expiry, when Core
-    // already answers allow (the base SDK flags it `expired` by local clock).
     await expect(
       new MastraFrameworkAdapter({ client }).waitForApproval(
         "wf",
         "run",
         "act",
         undefined,
-        { initialPollIntervalMs: 200, maxPollIntervalMs: 200 },
-        expiresAt
+        { initialPollIntervalMs: 1, maxPollIntervalMs: 1 },
+        new Date(Date.now() + 60_000).toISOString()
       )
     ).resolves.toMatchObject({ expired: true, verdict: "allow" });
   });
