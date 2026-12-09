@@ -98,16 +98,38 @@ export async function executeGovernedActivity<TInput, TOutput>(
   };
 
   if (dependencies.config.sendStartEvent) {
-    const startVerdict = await evaluateActivityEvent(
-      dependencies,
-      { event_type: WorkflowEventType.WORKFLOW_STARTED, ...runFields },
-      true
-    );
+    const activityId = randomUUID();
 
-    if (startVerdict && Verdict.shouldStop(startVerdict.verdict)) {
-      throw new GovernanceHaltError(
-        startVerdict.reason ?? "Tool blocked by governance"
+    try {
+      const startVerdict = await evaluateActivityEvent(
+        dependencies,
+        {
+          activity_id: activityId,
+          event_type: WorkflowEventType.WORKFLOW_STARTED,
+          ...runFields
+        },
+        true
       );
+
+      await enforceEntryVerdict(startVerdict, {
+        activityId,
+        client: dependencies.client,
+        hitlEnabled: dependencies.config.hitlEnabled,
+        label: "Tool",
+        runId: runContext.runId,
+        workflowId
+      });
+    } catch (error) {
+      await closeStoppedRun(
+        () =>
+          evaluateActivityEvent(dependencies, {
+            error: serializeError(error),
+            event_type: WorkflowEventType.WORKFLOW_FAILED,
+            ...runFields
+          }),
+        runContext.runId
+      );
+      throw error;
     }
   }
 
@@ -482,6 +504,88 @@ const inflightInlineApprovalWaits = new Map<string, Promise<void>>();
  * rejection/expiry, but deliberately NOT on a timeout (`ApprovalPendingError`)
  * so a still-outstanding approval remains discoverable by a future resume.
  */
+/**
+ * Enforce the verdict of a run's entry event (WorkflowStarted, or the signal
+ * that starts or resumes the run) before the run does anything. BLOCK/HALT
+ * throw `GovernanceHaltError`. REQUIRE_APPROVAL waits here with the inline
+ * approval poll, so nothing runs while it is pending; an approval lets the run
+ * continue, a rejection throws `ApprovalRejectedError` and an expiry
+ * `ApprovalExpiredError`. With `hitlEnabled: false` nothing waits, so it fails
+ * closed with `ApprovalPendingError`. The entry event must have carried
+ * `activityId`: Core's approval poll looks the approval up by it.
+ */
+export async function enforceEntryVerdict(
+  verdict: GovernanceVerdictResponse | null,
+  entry: {
+    activityId: string;
+    client: OpenBoxClient;
+    hitlEnabled: boolean;
+    /** "Agent", "Workflow" or "Tool", for the error messages. */
+    label: string;
+    runId: string;
+    workflowId: string;
+  }
+): Promise<void> {
+  if (!verdict) {
+    return;
+  }
+
+  if (Verdict.shouldStop(verdict.verdict)) {
+    throw new GovernanceHaltError(
+      verdict.reason ?? `${entry.label} blocked by governance`
+    );
+  }
+
+  if (!Verdict.requiresApproval(verdict.verdict)) {
+    return;
+  }
+
+  if (!entry.hitlEnabled) {
+    throw approvalNotAwaitedError(
+      `${entry.label.toLowerCase()} ${entry.workflowId}`,
+      verdict.reason
+    );
+  }
+
+  await new MastraFrameworkAdapter({ client: entry.client }).waitForApproval(
+    entry.workflowId,
+    entry.runId,
+    entry.activityId,
+    verdict.reason
+  );
+}
+
+/** REQUIRE_APPROVAL while `hitlEnabled` is false: nothing waits, so nothing runs. */
+export function approvalNotAwaitedError(
+  subject: string,
+  reason: string | undefined
+): ApprovalPendingError {
+  return new ApprovalPendingError(
+    `Approval required before ${subject} can run, and hitlEnabled is false, ` +
+      "so the SDK does not wait for it" +
+      (reason ? `: ${reason}` : "")
+  );
+}
+
+/**
+ * Close a run stopped at its entry with WorkflowFailed (`send`), so Core ends
+ * the session (`blocked` after a BLOCK) instead of leaving it pending. Best
+ * effort: a failed send is logged and never replaces the stop.
+ */
+export async function closeStoppedRun(
+  send: () => Promise<unknown>,
+  runId: string
+): Promise<void> {
+  try {
+    await send();
+  } catch (closeError) {
+    console.warn(
+      `[openbox-sdk] Could not close the stopped run ${runId}: ` +
+        (closeError instanceof Error ? closeError.message : String(closeError))
+    );
+  }
+}
+
 async function waitForApprovalInline(
   client: OpenBoxClient,
   descriptor: ReturnType<typeof resolveActivityDescriptor>,

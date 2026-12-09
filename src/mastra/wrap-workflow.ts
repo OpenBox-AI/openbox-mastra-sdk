@@ -6,7 +6,11 @@ import {
   getPendingApproval,
   markActivityApproved
 } from "../governance/approval-registry.js";
+import { randomUUID } from "node:crypto";
+
 import {
+  closeStoppedRun,
+  enforceEntryVerdict,
   executeGovernedActivity,
   serializeValue,
   type WorkflowSuspendContext
@@ -224,23 +228,7 @@ async function executeWorkflowRun(
     !options.config.skipWorkflowTypes.has(workflow.id) &&
     options.config.sendStartEvent
   ) {
-    const startVerdict = await evaluateWorkflowEvent(
-      context,
-      {
-        event_type: WorkflowEventType.WORKFLOW_STARTED,
-        run_id: run.runId,
-        task_queue: "mastra",
-        workflow_id: workflow.id,
-        workflow_type: workflow.id
-      },
-      true
-    );
-
-    if (startVerdict && Verdict.shouldStop(startVerdict.verdict)) {
-      throw new GovernanceHaltError(
-        startVerdict.reason ?? "Workflow blocked by governance"
-      );
-    }
+    await enforceWorkflowStart(context);
   }
 
   return runWithOpenBoxExecutionContext(
@@ -288,23 +276,7 @@ function executeWorkflowStream(
         !options.config.skipWorkflowTypes.has(workflow.id) &&
         options.config.sendStartEvent
       ) {
-        const startVerdict = await evaluateWorkflowEvent(
-          context,
-          {
-            event_type: WorkflowEventType.WORKFLOW_STARTED,
-            run_id: run.runId,
-            task_queue: "mastra",
-            workflow_id: workflow.id,
-            workflow_type: workflow.id
-          },
-          true
-        );
-
-        if (startVerdict && Verdict.shouldStop(startVerdict.verdict)) {
-          throw new GovernanceHaltError(
-            startVerdict.reason ?? "Workflow blocked by governance"
-          );
-        }
+        await enforceWorkflowStart(context);
       }
 
       return operation();
@@ -340,6 +312,46 @@ function executeWorkflowStream(
       };
     }
   });
+}
+
+/**
+ * Send WorkflowStarted and enforce its verdict before any step runs (see
+ * `enforceEntryVerdict`). A run stopped here is closed with WorkflowFailed.
+ */
+async function enforceWorkflowStart(context: {
+  options: WrapToolOptions;
+  run: WorkflowRunLike;
+  workflow: AnyWorkflow & { id: string };
+}): Promise<void> {
+  const { options, run, workflow } = context;
+  const activityId = randomUUID();
+
+  try {
+    const startVerdict = await evaluateWorkflowEvent(
+      context,
+      {
+        activity_id: activityId,
+        event_type: WorkflowEventType.WORKFLOW_STARTED,
+        run_id: run.runId,
+        task_queue: "mastra",
+        workflow_id: workflow.id,
+        workflow_type: workflow.id
+      },
+      true
+    );
+
+    await enforceEntryVerdict(startVerdict, {
+      activityId,
+      client: options.client,
+      hitlEnabled: options.config.hitlEnabled,
+      label: "Workflow",
+      runId: run.runId,
+      workflowId: workflow.id
+    });
+  } catch (error) {
+    await closeStoppedRun(() => sendWorkflowFailure(context, error), run.runId);
+    throw error;
+  }
 }
 
 async function finalizeWorkflowResult(
@@ -418,38 +430,52 @@ async function handleResumeSignal(
     return;
   }
 
-  const verdict = await evaluateWorkflowEvent(
-    {
-      options,
-      run,
-      workflow
-    },
-    {
-      event_type: WorkflowEventType.SIGNAL_RECEIVED,
-      run_id: run.runId,
-      signal_args: serializeValue({
-        forEachIndex: resumeArgs?.forEachIndex,
-        resumeData: resumeArgs?.resumeData,
-        step: resumeArgs?.step
-      }),
-      signal_name: signalName,
-      task_queue: "mastra",
-      workflow_id: workflow.id,
-      workflow_type: workflow.id
-    },
-    true
-  );
+  const context = { options, run, workflow };
+  const activityId = randomUUID();
 
-  if (verdict && Verdict.shouldStop(verdict.verdict)) {
-    options.spanProcessor.setVerdict(
-      workflow.id,
-      verdict.verdict,
-      verdict.reason,
-      run.runId
+  try {
+    const verdict = await evaluateWorkflowEvent(
+      context,
+      {
+        activity_id: activityId,
+        event_type: WorkflowEventType.SIGNAL_RECEIVED,
+        run_id: run.runId,
+        signal_args: serializeValue({
+          forEachIndex: resumeArgs?.forEachIndex,
+          resumeData: resumeArgs?.resumeData,
+          step: resumeArgs?.step
+        }),
+        signal_name: signalName,
+        task_queue: "mastra",
+        workflow_id: workflow.id,
+        workflow_type: workflow.id
+      },
+      true
     );
-    throw new GovernanceHaltError(
-      verdict.reason ?? "Workflow blocked by governance"
-    );
+
+    if (verdict && Verdict.shouldStop(verdict.verdict)) {
+      options.spanProcessor.setVerdict(
+        workflow.id,
+        verdict.verdict,
+        verdict.reason,
+        run.runId
+      );
+    }
+
+    await enforceEntryVerdict(verdict, {
+      activityId,
+      client: options.client,
+      hitlEnabled: options.config.hitlEnabled,
+      label: "Workflow",
+      runId: run.runId,
+      workflowId: workflow.id
+    });
+  } catch (error) {
+    // A still-pending approval may be resumed again later: keep the run open.
+    if (!(error instanceof ApprovalPendingError)) {
+      await closeStoppedRun(() => sendWorkflowFailure(context, error), run.runId);
+    }
+    throw error;
   }
 }
 

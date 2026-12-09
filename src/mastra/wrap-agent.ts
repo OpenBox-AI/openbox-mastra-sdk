@@ -8,6 +8,8 @@ import {
   markActivityApproved
 } from "../governance/approval-registry.js";
 import {
+  closeStoppedRun,
+  enforceEntryVerdict,
   normalizeSpansForGovernance,
   serializeValue
 } from "../governance/activity-runtime.js";
@@ -28,7 +30,6 @@ import {
   WorkflowSpanBuffer
 } from "../types/index.js";
 import { isLlmProviderUrl, llmProviderFromUrl } from "../otel/llm-provider-url.js";
-import { MastraFrameworkAdapter } from "./framework-adapter.js";
 import type { WrapToolOptions } from "./wrap-tool.js";
 
 const OPENBOX_WRAPPED_AGENT = Symbol.for("openbox.mastra.wrapAgent");
@@ -2116,34 +2117,14 @@ async function enforceAgentEntryEvent(
     true
   );
 
-  if (!verdict) {
-    return;
-  }
-
-  if (Verdict.shouldStop(verdict.verdict)) {
-    throw new GovernanceHaltError(
-      verdict.reason ?? "Agent blocked by governance"
-    );
-  }
-
-  if (!Verdict.requiresApproval(verdict.verdict)) {
-    return;
-  }
-
-  if (!options.config.hitlEnabled) {
-    throw new ApprovalPendingError(
-      `Approval required before agent ${String(payload.workflow_type)} can run, ` +
-        "and hitlEnabled is false, so the SDK does not wait for it" +
-        (verdict.reason ? `: ${verdict.reason}` : "")
-    );
-  }
-
-  await new MastraFrameworkAdapter({ client: options.client }).waitForApproval(
-    payload.workflow_id,
-    payload.run_id,
+  await enforceEntryVerdict(verdict, {
     activityId,
-    verdict.reason
-  );
+    client: options.client,
+    hitlEnabled: options.config.hitlEnabled,
+    label: "Agent",
+    runId: payload.run_id,
+    workflowId: payload.workflow_id
+  });
 }
 
 /**
@@ -2160,18 +2141,17 @@ async function closeStoppedAgentRun(
   agentGoal?: string
 ): Promise<void> {
   try {
-    await evaluateAgentEvent(options, {
-      error: serializeError(error),
-      event_type: WorkflowEventType.WORKFLOW_FAILED,
-      ...(agentGoal ? { goal: agentGoal } : {}),
-      run_id: runId,
-      workflow_id: workflowId,
-      workflow_type: workflowType
-    });
-  } catch (closeError) {
-    console.warn(
-      `[openbox-sdk] Could not close the stopped agent run ${runId}: ` +
-        (closeError instanceof Error ? closeError.message : String(closeError))
+    await closeStoppedRun(
+      () =>
+        evaluateAgentEvent(options, {
+          error: serializeError(error),
+          event_type: WorkflowEventType.WORKFLOW_FAILED,
+          ...(agentGoal ? { goal: agentGoal } : {}),
+          run_id: runId,
+          workflow_id: workflowId,
+          workflow_type: workflowType
+        }),
+      runId
     );
   } finally {
     clearAgentRunState(runId);

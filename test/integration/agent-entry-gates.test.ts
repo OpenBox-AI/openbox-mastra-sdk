@@ -7,7 +7,6 @@ import {
   ApprovalRejectedError,
   GovernanceHaltError,
   GovernanceRefusalError,
-  MastraFrameworkAdapter,
   OpenBoxClient,
   OpenBoxSpanProcessor,
   parseOpenBoxConfig,
@@ -19,6 +18,7 @@ import {
   type OpenBoxServerHandlers,
   type OpenBoxTestServer
 } from "../helpers/openbox-server.js";
+import { useFastApprovalPolls } from "../helpers/fast-approval-polls.js";
 
 const EVALUATE = "/api/v1/governance/evaluate";
 const APPROVAL = "/api/v1/governance/approval";
@@ -27,25 +27,7 @@ const PAST = "2020-01-01T00:00:00+00:00";
 let server: OpenBoxTestServer | undefined;
 
 beforeEach(() => {
-  // Same poll loop, shorter pauses, so a test waits milliseconds, not seconds.
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- re-bound with .call(this) below
-  const realWait = MastraFrameworkAdapter.prototype.waitForApproval;
-  vi.spyOn(
-    MastraFrameworkAdapter.prototype,
-    "waitForApproval"
-  ).mockImplementation(function (
-    this: MastraFrameworkAdapter,
-    workflowId,
-    runId,
-    activityId,
-    reason
-  ) {
-    return realWait.call(this, workflowId, runId, activityId, reason, {
-      initialPollIntervalMs: 5,
-      maxPollIntervalMs: 10,
-      timeoutMs: 5_000
-    });
-  });
+  useFastApprovalPolls();
 });
 
 afterEach(async () => {
