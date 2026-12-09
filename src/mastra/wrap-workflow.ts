@@ -1,21 +1,17 @@
 import type { WorkflowRunOutput } from "@mastra/core/stream";
 import type { AnyWorkflow, Step, WorkflowResult } from "@mastra/core/workflows";
 
-import {
-  clearPendingApproval,
-  getPendingApproval,
-  markActivityApproved
-} from "../governance/approval-registry.js";
 import { randomUUID } from "node:crypto";
 
 import {
+  checkPendingApprovalOnResume,
   closeStoppedRun,
   enforceEntryVerdict,
+  enforceResumeEntry,
   executeGovernedActivity,
   serializeValue,
   type WorkflowSuspendContext
 } from "../governance/activity-runtime.js";
-import { parseApprovalDecision } from "../client/index.js";
 import {
   getOpenBoxExecutionContext,
   mergeOpenBoxEventMetadata,
@@ -23,9 +19,7 @@ import {
 } from "../governance/context.js";
 import type { GovernanceVerdictResponse } from "../types/index.js";
 import {
-  ApprovalExpiredError,
   ApprovalPendingError,
-  ApprovalRejectedError,
   GovernanceHaltError,
   Verdict,
   WorkflowEventType
@@ -157,8 +151,7 @@ function wrapRun(
   baseRun.resume = (async (...args: Parameters<typeof run.resume>) => {
     const [resumeArgs] = args;
 
-    await handleResumeSignal(run, workflow, options, resumeArgs);
-    await pollPendingApproval(run, options);
+    await handleResume(run, workflow, options, resumeArgs);
 
     return executeWorkflowRun(
       {
@@ -180,6 +173,7 @@ function wrapRun(
         workflow,
         options
       },
+      "start",
       async () => originalStream(...args),
       streamArgs?.inputData
     );
@@ -189,8 +183,7 @@ function wrapRun(
     const [resumeArgs] = args;
 
     const streamFactory = async () => {
-      await handleResumeSignal(run, workflow, options, resumeArgs);
-      await pollPendingApproval(run, options);
+      await handleResume(run, workflow, options, resumeArgs);
 
       return originalResumeStream(...args);
     };
@@ -201,6 +194,7 @@ function wrapRun(
         workflow,
         options
       },
+      "resume",
       streamFactory
     );
   }) as typeof run.resumeStream;
@@ -256,6 +250,7 @@ function executeWorkflowStream(
     run: WorkflowRunLike;
     workflow: AnyWorkflow & { id: string };
   },
+  phase: "resume" | "start",
   operation: () => Promise<WorkflowRunOutput<WorkflowResult<any, any, any, any>>>,
   inputData?: unknown
 ): WorkflowRunOutput<WorkflowResult<any, any, any, any>> {
@@ -269,7 +264,9 @@ function executeWorkflowStream(
       workflowType: workflow.id
     },
     async () => {
+      // A resumed run already started: WorkflowStarted is sent once, on start.
       if (
+        phase === "start" &&
         !options.config.skipWorkflowTypes.has(workflow.id) &&
         options.config.sendStartEvent
       ) {
@@ -283,13 +280,18 @@ function executeWorkflowStream(
     WorkflowResult<any, any, any, any>
   >;
 
-  void streamPromise.then(output => {
-    Object.assign(placeholder, output);
+  // A stop at the entry rejects streamPromise; the caller gets the error from
+  // the proxy below, so this side branch only has to not leave it unhandled.
+  streamPromise.then(
+    output => {
+      Object.assign(placeholder, output);
 
-    void output.result
-      .then(result => finalizeWorkflowResult(context, result, inputData))
-      .catch(error => sendWorkflowFailure(context, error));
-  });
+      void output.result
+        .then(result => finalizeWorkflowResult(context, result, inputData))
+        .catch(error => sendWorkflowFailure(context, error));
+    },
+    () => undefined
+  );
 
   return new Proxy(placeholder, {
     get(_target, property, receiver) {
@@ -407,7 +409,14 @@ async function sendWorkflowFailure(
   });
 }
 
-async function handleResumeSignal(
+/**
+ * Gate a resume before any step runs: the resume signal (its verdict enforced
+ * like any entry, an approval still pending from an earlier resume polled
+ * again), then the tool or step approval the run suspended on. A run stopped
+ * here is closed with WorkflowFailed; one still waiting for an approval
+ * (`ApprovalPendingError`) stays open so it can be resumed again.
+ */
+async function handleResume(
   run: WorkflowRunLike,
   workflow: AnyWorkflow & { id: string },
   options: WrapToolOptions,
@@ -419,110 +428,65 @@ async function handleResumeSignal(
   } | undefined
 ): Promise<void> {
   const signalName = resumeArgs?.label ?? "resume";
-
-  if (
-    options.config.skipWorkflowTypes.has(workflow.id) ||
-    options.config.skipSignals.has(signalName)
-  ) {
-    return;
-  }
-
   const context = { options, run, workflow };
-  const activityId = randomUUID();
 
   try {
-    const verdict = await evaluateWorkflowEvent(
-      context,
-      {
-        activity_id: activityId,
-        event_type: WorkflowEventType.SIGNAL_RECEIVED,
-        run_id: run.runId,
-        signal_args: serializeValue({
-          forEachIndex: resumeArgs?.forEachIndex,
-          resumeData: resumeArgs?.resumeData,
-          step: resumeArgs?.step
-        }),
-        signal_name: signalName,
-        task_queue: "mastra",
-        workflow_id: workflow.id,
-        workflow_type: workflow.id
-      },
-      true
-    );
+    if (
+      !options.config.skipWorkflowTypes.has(workflow.id) &&
+      !options.config.skipSignals.has(signalName)
+    ) {
+      const signalArgs = serializeValue({
+        forEachIndex: resumeArgs?.forEachIndex,
+        resumeData: resumeArgs?.resumeData,
+        step: resumeArgs?.step
+      });
 
-    if (verdict && Verdict.shouldStop(verdict.verdict)) {
-      options.spanProcessor.setVerdict(
-        workflow.id,
-        verdict.verdict,
-        verdict.reason,
-        run.runId
+      await enforceResumeEntry(
+        async activityId => {
+          const verdict = await evaluateWorkflowEvent(
+            context,
+            {
+              activity_id: activityId,
+              event_type: WorkflowEventType.SIGNAL_RECEIVED,
+              run_id: run.runId,
+              signal_args: signalArgs,
+              signal_name: signalName,
+              task_queue: "mastra",
+              workflow_id: workflow.id,
+              workflow_type: workflow.id
+            },
+            true
+          );
+
+          if (verdict && Verdict.shouldStop(verdict.verdict)) {
+            options.spanProcessor.setVerdict(
+              workflow.id,
+              verdict.verdict,
+              verdict.reason,
+              run.runId
+            );
+          }
+
+          return verdict;
+        },
+        {
+          client: options.client,
+          config: options.config,
+          label: "Workflow",
+          runId: run.runId,
+          signalArgs,
+          workflowId: workflow.id
+        }
       );
     }
 
-    await enforceEntryVerdict(verdict, {
-      activityId,
-      client: options.client,
-      config: options.config,
-      label: "Workflow",
-      runId: run.runId,
-      workflowId: workflow.id
-    });
+    await checkPendingApprovalOnResume(options.client, run.runId);
   } catch (error) {
-    // A still-pending approval may be resumed again later: keep the run open.
     if (!(error instanceof ApprovalPendingError)) {
       await closeStoppedRun(() => sendWorkflowFailure(context, error), run.runId);
     }
     throw error;
   }
-}
-
-async function pollPendingApproval(
-  run: WorkflowRunLike,
-  options: WrapToolOptions
-): Promise<void> {
-  const pending = getPendingApproval(run.runId);
-
-  if (!pending) {
-    return;
-  }
-
-  const approval = await options.client.pollApproval({
-    activityId: pending.activityId,
-    runId: pending.runId,
-    workflowId: pending.workflowId
-  });
-
-  if (!approval) {
-    throw new ApprovalPendingError("Failed to check approval status, retrying...");
-  }
-
-  if (approval.expired) {
-    clearPendingApproval(run.runId);
-    throw new ApprovalExpiredError(
-      `Approval expired for activity ${pending.activityType}`
-    );
-  }
-
-  // Strict decision parsing at the human-approval trust boundary (base wins —
-  // see migration-notes.md "approval wire format").
-  const verdict = parseApprovalDecision(approval);
-
-  if (verdict === Verdict.ALLOW) {
-    markActivityApproved(pending.runId, pending.activityId);
-    clearPendingApproval(run.runId);
-    return;
-  }
-
-  if (verdict !== null && Verdict.shouldStop(verdict)) {
-    clearPendingApproval(run.runId);
-    throw new ApprovalRejectedError(
-      `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
-    );
-  }
-
-  throw new ApprovalPendingError(
-    `Awaiting approval for activity ${pending.activityType}`
-  );
 }
 
 async function evaluateWorkflowEvent(

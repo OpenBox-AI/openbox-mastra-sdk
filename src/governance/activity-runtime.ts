@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { ToolExecutionContext } from "@mastra/core/tools";
 
-import type { ApprovalPollResponse, OpenBoxClient } from "../client/index.js";
+import {
+  parseApprovalDecision,
+  type ApprovalPollResponse,
+  type OpenBoxClient
+} from "../client/index.js";
 import {
   resolveOpenBoxMultiAgentSessionId,
   type OpenBoxConfig
@@ -29,6 +33,7 @@ import {
 import {
   clearActivityApproval,
   clearPendingApproval,
+  getPendingApproval,
   isActivityApproved,
   markActivityApproved,
   setPendingApproval
@@ -392,7 +397,7 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
           const workflowSuspend = runtimeContext.workflow?.suspend;
 
           if (workflowSuspend) {
-            return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
+                  return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
           }
 
           const approval = await waitForApprovalInline(
@@ -614,6 +619,107 @@ export async function closeStoppedRun(
         (closeError instanceof Error ? closeError.message : String(closeError))
     );
   }
+}
+
+/**
+ * A resume approval still pending when the wait limit ran out, kept per run so
+ * the next resume polls that same approval (same activity_id) instead of
+ * sending a new signal that opens a second one. Reused only for the same
+ * signal arguments: other resume data needs its own review.
+ * ponytail: in-process only; a resume in another process sends a new signal.
+ */
+const keptResumeApprovals = new Map<
+  string,
+  { activityId: string; argsKey: string; verdict: GovernanceVerdictResponse }
+>();
+
+/**
+ * Send a resume signal (`send`, with the activity_id to use) and enforce its
+ * verdict like any entry (`enforceEntryVerdict`), or wait again on the
+ * approval an earlier resume of this run left pending.
+ */
+export async function enforceResumeEntry(
+  send: (activityId: string) => Promise<GovernanceVerdictResponse | null>,
+  entry: Omit<Parameters<typeof enforceEntryVerdict>[1], "activityId"> & {
+    signalArgs: unknown;
+  }
+): Promise<void> {
+  const argsKey = JSON.stringify(entry.signalArgs ?? null);
+  const kept = keptResumeApprovals.get(entry.runId);
+  keptResumeApprovals.delete(entry.runId);
+  const reuse = kept?.argsKey === argsKey ? kept : undefined;
+  const activityId = reuse?.activityId ?? randomUUID();
+  const verdict = reuse?.verdict ?? (await send(activityId));
+
+  try {
+    await enforceEntryVerdict(verdict, { ...entry, activityId });
+  } catch (error) {
+    // The wait limit ran out: the approval is still open on the platform.
+    if (
+      error instanceof ApprovalPendingError &&
+      entry.config.hitlEnabled &&
+      verdict
+    ) {
+      keptResumeApprovals.set(entry.runId, { activityId, argsKey, verdict });
+    }
+    throw error;
+  }
+}
+
+/**
+ * At resume, poll once for the tool or step approval the run suspended on.
+ * Approved: the activity is marked approved. Rejected or expired: throws, and
+ * the caller closes the run. Still pending, or the poll failed:
+ * `ApprovalPendingError`, and the run stays open for another resume.
+ */
+export async function checkPendingApprovalOnResume(
+  client: OpenBoxClient,
+  runId: string
+): Promise<void> {
+  const pending = getPendingApproval(runId);
+
+  if (!pending) {
+    return;
+  }
+
+  const approval = await client.pollApproval({
+    activityId: pending.activityId,
+    runId: pending.runId,
+    workflowId: pending.workflowId
+  });
+
+  if (!approval) {
+    throw new ApprovalPendingError("Failed to check approval status, retrying...");
+  }
+
+  // Strict decision parsing at the human-approval trust boundary; the
+  // decision is read before `expired` (an approval granted in time stays
+  // approved when it is read after its expiry).
+  const verdict = parseApprovalDecision(approval);
+
+  if (verdict === Verdict.ALLOW) {
+    markActivityApproved(pending.runId, pending.activityId);
+    clearPendingApproval(runId);
+    return;
+  }
+
+  if (approval.expired) {
+    clearPendingApproval(runId);
+    throw new ApprovalExpiredError(
+      `Approval expired for activity ${pending.activityType}`
+    );
+  }
+
+  if (verdict !== null && Verdict.shouldStop(verdict)) {
+    clearPendingApproval(runId);
+    throw new ApprovalRejectedError(
+      `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
+    );
+  }
+
+  throw new ApprovalPendingError(
+    `Awaiting approval for activity ${pending.activityType}`
+  );
 }
 
 /**

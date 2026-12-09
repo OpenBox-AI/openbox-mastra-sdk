@@ -371,9 +371,11 @@ describe("wrapWorkflow", () => {
   it("raises ApprovalExpiredError when the stored approval has expired on resume", async () => {
     const server = await startOpenBoxServer({
       approval() {
+        // Still pending when its expiry passed. (An allow that is read after
+        // the expiry is an approval granted in time, so it is not expired.)
         return {
           approval_expiration_time: "2000-01-01T00:00:00Z",
-          verdict: "allow"
+          verdict: "require_approval"
         };
       },
       evaluate(body) {

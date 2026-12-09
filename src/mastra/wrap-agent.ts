@@ -3,24 +3,18 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 
 import {
-  clearPendingApproval,
-  getPendingApproval,
-  markActivityApproved
-} from "../governance/approval-registry.js";
-import {
+  checkPendingApprovalOnResume,
   closeStoppedRun,
   enforceEntryVerdict,
+  enforceResumeEntry,
   normalizeSpansForGovernance,
   serializeValue
 } from "../governance/activity-runtime.js";
-import { parseApprovalDecision } from "../client/index.js";
 import { resolveOpenBoxMultiAgentSessionId } from "../config/index.js";
 import { runWithOpenBoxExecutionContext } from "../governance/context.js";
 import type { GovernanceVerdictResponse } from "../types/index.js";
 import {
-  ApprovalExpiredError,
   ApprovalPendingError,
-  ApprovalRejectedError,
   GovernanceAPIError,
   GovernanceHaltError,
   Verdict,
@@ -555,85 +549,65 @@ async function handleAgentResume(
     OPENBOX_AGENT_RUN_GOALS.set(runId, effectiveGoal);
   }
 
-  if (
-    !options.config.skipWorkflowTypes.has(workflowType) &&
-    !options.config.skipSignals.has("resume")
-  ) {
-    try {
-      await enforceAgentEntryEvent(options, {
-        event_type: WorkflowEventType.SIGNAL_RECEIVED,
-        ...(effectiveGoal ? { goal: effectiveGoal } : {}),
-        run_id: runId,
-        signal_args: appendGoalToSignalArgs(
-          serializeValue(resumeData),
-          effectiveGoal
-        ),
-        signal_name: "resume",
-        task_queue: "mastra",
-        workflow_id: workflowId,
-        workflow_type: workflowType
-      });
-    } catch (error) {
-      // A still-pending approval may be resumed again later: keep the run open.
-      if (!(error instanceof ApprovalPendingError)) {
-        await closeStoppedAgentRun(
-          options,
+  // Gate the resume before the agent continues: the resume signal (an
+  // approval still pending from an earlier resume is polled again, not asked
+  // for twice), then the tool approval the run suspended on. A run stopped
+  // here is closed with WorkflowFailed; one still waiting for an approval
+  // (`ApprovalPendingError`) stays open so it can be resumed again.
+  try {
+    if (
+      !options.config.skipWorkflowTypes.has(workflowType) &&
+      !options.config.skipSignals.has("resume")
+    ) {
+      const signalArgs = appendGoalToSignalArgs(
+        serializeValue(resumeData),
+        effectiveGoal
+      );
+
+      await enforceResumeEntry(
+        activityId =>
+          evaluateAgentEvent(
+            options,
+            {
+              activity_id: activityId,
+              event_type: WorkflowEventType.SIGNAL_RECEIVED,
+              ...(effectiveGoal ? { goal: effectiveGoal } : {}),
+              run_id: runId,
+              signal_args: signalArgs,
+              signal_name: "resume",
+              task_queue: "mastra",
+              workflow_id: workflowId,
+              workflow_type: workflowType
+            },
+            undefined,
+            undefined,
+            true
+          ),
+        {
+          client: options.client,
+          config: options.config,
+          label: "Agent",
           runId,
-          workflowId,
-          workflowType,
-          error,
-          effectiveGoal
-        );
-      }
-      throw error;
+          signalArgs,
+          workflowId
+        }
+      );
     }
+
+    await checkPendingApprovalOnResume(options.client, runId);
+  } catch (error) {
+    if (!(error instanceof ApprovalPendingError)) {
+      await closeStoppedAgentRun(
+        options,
+        runId,
+        workflowId,
+        workflowType,
+        error,
+        effectiveGoal
+      );
+    }
+    throw error;
   }
-
-  const pending = getPendingApproval(runId);
-
-  if (!pending) {
-    return;
-  }
-
-  const approval = await options.client.pollApproval({
-    activityId: pending.activityId,
-    runId: pending.runId,
-    workflowId: pending.workflowId
-  });
-
-  if (!approval) {
-    throw new ApprovalPendingError("Failed to check approval status, retrying...");
-  }
-
-  if (approval.expired) {
-    clearPendingApproval(runId);
-    throw new ApprovalExpiredError(
-      `Approval expired for activity ${pending.activityType}`
-    );
-  }
-
-  // Strict decision parsing at the human-approval trust boundary (base wins —
-  // see migration-notes.md "approval wire format"); unrecognized/garbled
-  // decisions fall through to "still pending" instead of the lenient
-  // evaluate-path parser's unknown-defaults-to-ALLOW behavior.
-  const verdict = parseApprovalDecision(approval);
-
-  if (verdict === Verdict.ALLOW) {
-    markActivityApproved(pending.runId, pending.activityId);
-    clearPendingApproval(runId);
-    return;
-  }
-
-  if (verdict !== null && Verdict.shouldStop(verdict)) {
-    clearPendingApproval(runId);
-    throw new ApprovalRejectedError(
-      `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
-    );
-  }
-
-  throw new ApprovalPendingError(
-    `Awaiting approval for activity ${pending.activityType}`
-  );
 }
 
 async function finalizeAgentSuccess(
