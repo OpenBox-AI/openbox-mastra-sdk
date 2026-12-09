@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { ToolExecutionContext } from "@mastra/core/tools";
 
-import { isCoreRefusal, type OpenBoxClient } from "../client/index.js";
+import type { OpenBoxClient } from "../client/index.js";
 import {
   resolveOpenBoxMultiAgentSessionId,
   type OpenBoxConfig
@@ -14,12 +14,9 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
-  ContractError,
-  GovernanceAPIError,
   GovernanceVerdictResponse,
   GovernanceHaltError,
   GuardrailsValidationError,
-  OpenBoxAuthError,
   Verdict,
   WorkflowEventType,
   WorkflowSpanBuffer
@@ -925,16 +922,13 @@ async function evaluateActivityEvent(
   try {
     return await dependencies.client.evaluate(body);
   } catch (error) {
-    // ACTIVITY_STARTED (isGatingEvent=true) gates the operation — its verdict
-    // decides whether the tool/step runs — so it must fail CLOSED on an
-    // auth/signing/governance-API/contract error even under the default
-    // fail_open policy: the client already throws loud on these (never a
-    // network outage), so re-swallowing them to `null` (= ALLOW) here would
-    // silently bypass governance. Mirrors base SDK's `isFailClosedCondition`
-    // (runtime/hook-evaluator-types.ts). ACTIVITY_COMPLETED (isGatingEvent=
-    // false) fires after the operation already ran — telemetry only, nothing
-    // left to gate — and follows onApiError; a fail-open is logged at ERROR.
-    if (isGatingEvent && isFailClosedGovernanceError(error)) {
+    // A gating event (isGatingEvent=true) decides whether the operation runs.
+    // Under fail_open the client never throws for an outage (it returns null),
+    // so anything thrown here is a refusal, a contract violation or a
+    // credential failure: it blocks under every policy. ACTIVITY_COMPLETED
+    // (isGatingEvent=false) fires after the operation already ran — telemetry
+    // only — and follows onApiError; a fail-open is logged at ERROR.
+    if (isGatingEvent) {
       throw error;
     }
 
@@ -954,22 +948,6 @@ async function evaluateActivityEvent(
     );
     return null;
   }
-}
-
-/**
- * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
- * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error is never a network outage and must fail
- * CLOSED regardless of the configured `onApiError` policy — only a genuine
- * connectivity/outage failure may fail open.
- */
-function isFailClosedGovernanceError(error: unknown): boolean {
-  return (
-    error instanceof OpenBoxAuthError ||
-    error instanceof GovernanceAPIError ||
-    error instanceof ContractError ||
-    isCoreRefusal(error)
-  );
 }
 
 function withMultiAgentSessionId<T extends Record<string, unknown> & {

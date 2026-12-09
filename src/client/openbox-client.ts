@@ -6,7 +6,6 @@ import type { OpenBoxConfig as BaseOpenBoxConfig } from "@openbox-ai/openbox-sdk
 
 import {
   GovernanceAPIError,
-  GovernanceBlockedError,
   GovernanceRefusalError,
   GovernanceVerdictResponse,
   OpenBoxAuthError,
@@ -98,16 +97,21 @@ export class OpenBoxClient {
         if (!call || !isGovernanceRequest(input)) {
           return transport(input, { ...init, headers });
         }
-        // An evaluate retry only gets what is left of the call's timeout.
-        const signal =
-          call.deadline === undefined
-            ? init?.signal
-            : AbortSignal.any([
-                ...(init?.signal ? [init.signal] : []),
-                AbortSignal.timeout(
-                  Math.max(1, Math.floor(call.deadline - performance.now()))
-                )
-              ]);
+        // The retry budget starts at the first governance request, so identity
+        // setup (a token or bootstrap fetch) never shortens the first attempt:
+        // it keeps the base SDK's full timeout. A retry gets what is left.
+        const budget = call.budget;
+        let signal = init?.signal;
+        if (budget && budget.deadline === undefined) {
+          budget.deadline = performance.now() + this.timeoutSeconds * 1000;
+        } else if (budget?.deadline !== undefined) {
+          signal = AbortSignal.any([
+            ...(init?.signal ? [init.signal] : []),
+            AbortSignal.timeout(
+              Math.max(1, Math.floor(budget.deadline - performance.now()))
+            )
+          ]);
+        }
         const response = await transport(input, {
           ...init,
           headers,
@@ -157,9 +161,11 @@ export class OpenBoxClient {
     // always throws and is never retried, whatever `onApiError` says. An
     // outage is retried, but only inside the timeout: the first attempt gets
     // all of it, a retry only what a fast failure left. Then `onApiError`.
-    const deadline = performance.now() + this.timeoutSeconds * 1000;
+    // A credential failure (token, bootstrap, signing) throws from the base
+    // SDK before any request; every gate blocks on a thrown error.
+    const budget: RetryBudget = {};
     for (let attempt = 0; ; attempt += 1) {
-      const call: CoreCall = { deadline };
+      const call: CoreCall = { budget };
       let result: Awaited<ReturnType<BaseOpenBoxClient["evaluate"]>>;
       try {
         result = await coreCalls.run(call, () =>
@@ -167,9 +173,10 @@ export class OpenBoxClient {
         );
       } catch (error) {
         if (call.refusal) throw refusalError(call.refusal, error);
+        if (isUnparseableBody(error)) throw notAVerdict(error.message);
         if (
           isRetryableEvaluateError(error) &&
-          (await this.#retryWithinBudget(attempt, deadline))
+          (await this.#retryWithinBudget(attempt, budget))
         )
           continue;
         throw error;
@@ -182,9 +189,10 @@ export class OpenBoxClient {
       // server verdict (including BLOCK) must survive its fallback flag.
       if (result.fallbackUsed && Object.keys(result.raw).length === 0) {
         const reason = result.reason ?? "Governance API unavailable";
+        if (reason.startsWith(UNPARSEABLE_BODY)) throw notAVerdict(reason);
         if (
           isRetryableOutage(reason) &&
-          (await this.#retryWithinBudget(attempt, deadline))
+          (await this.#retryWithinBudget(attempt, budget))
         )
           continue;
         console.error(
@@ -192,6 +200,10 @@ export class OpenBoxClient {
             `policy evaluation (${this.onApiError}): ${reason}`
         );
         return null;
+      }
+      // A 2xx without a known verdict would parse as a silent ALLOW.
+      if (!isVerdictBody(result.raw)) {
+        throw notAVerdict(JSON.stringify(result.raw).slice(0, 200));
       }
       if (this.#debugEnabled) {
         console.info("[openbox-sdk] evaluate.response", {
@@ -243,11 +255,12 @@ export class OpenBoxClient {
   }
 
   /** Wait before an outage retry; false when no retry or budget is left. */
-  async #retryWithinBudget(attempt: number, deadline: number): Promise<boolean> {
+  async #retryWithinBudget(attempt: number, budget: RetryBudget): Promise<boolean> {
     const waitMs = this.evaluateRetryBaseDelayMs * 2 ** attempt;
     if (
       attempt >= this.evaluateMaxRetries ||
-      deadline - performance.now() <= waitMs
+      budget.deadline === undefined ||
+      budget.deadline - performance.now() <= waitMs
     ) {
       return false;
     }
@@ -599,10 +612,15 @@ function summarizeSpans(spans: unknown): {
 
 /** Per-call state shared between `evaluate`/`pollApproval` and the transport. */
 interface CoreCall {
-  /** `performance.now()` by which every evaluate attempt must finish. */
-  deadline?: number;
+  /** Evaluate only: the retry budget shared by every attempt of one call. */
+  budget?: RetryBudget;
   /** Set when Core refused the call. */
   refusal?: CoreRefusal | undefined;
+}
+
+interface RetryBudget {
+  /** `performance.now()` deadline, set when the first governance request goes out. */
+  deadline?: number;
 }
 
 interface CoreRefusal {
@@ -614,17 +632,61 @@ interface CoreRefusal {
 
 const coreCalls = new AsyncLocalStorage<CoreCall>();
 const REFUSAL_STATUSES = new Set([401, 402, 403]);
-// 401/403 errors the base SDK threw and Core's refusal contract covers.
-const refusedAuthErrors = new WeakSet<object>();
+const UNPARSEABLE_BODY = "Governance API returned unparseable body";
+
+// Every decision name Core sends (v1.1 verdicts + v1.0 actions), normalized the
+// way the base SDK's `verdictFromString` normalizes (lower-case, `-` → `_`).
+const KNOWN_DECISIONS = new Set([
+  "allow",
+  "constrain",
+  "require_approval",
+  "request_approval",
+  "block",
+  "halt",
+  "continue",
+  "stop"
+]);
 
 /**
- * True for a deliberate Core refusal (HTTP 401/402/403 or `refusal: true`).
- * Callers treat it like `fail_closed`, whatever `onApiError` says.
+ * True when `body` is a verdict the base parser reads as Core meant it: a JSON
+ * object whose decision (a non-blank `verdict`, else `action`) is a known name.
+ * Anything else would parse lenient as ALLOW.
+ *
+ * ponytail: copy of `isVerdictBody` in OpenBox-AI/openbox-sdk-ts#9
+ * (unreleased); the base client does this check itself once it is the
+ * dependency, and this copy can go.
  */
-export function isCoreRefusal(error: unknown): boolean {
+function isVerdictBody(body: unknown): boolean {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
+  const record = body as Record<string, unknown>;
+  const verdict = record.verdict;
+  const decision =
+    typeof verdict === "string" && verdict.trim() ? verdict : record.action;
   return (
-    error instanceof GovernanceBlockedError ||
-    (typeof error === "object" && error !== null && refusedAuthErrors.has(error))
+    typeof decision === "string" &&
+    KNOWN_DECISIONS.has(decision.toLowerCase().replace(/-/g, "_"))
+  );
+}
+
+function isUnparseableBody(error: unknown): error is Error {
+  return error instanceof Error && error.message.startsWith(UNPARSEABLE_BODY);
+}
+
+/**
+ * A 2xx that is not a verdict (an empty body, `null`, an unknown verdict name,
+ * not JSON) is a contract violation, not an outage: it blocks under every
+ * `onApiError` policy. ponytail: a body that breaks off while being read also
+ * lands here (the base SDK reports both as unparseable); #9 retries that one
+ * as an outage.
+ */
+function notAVerdict(detail: string): GovernanceAPIError {
+  console.error(
+    "[openbox-sdk] OpenBox Core answered evaluate without a known verdict " +
+      `(${detail}); contract violation, blocking regardless of onApiError.`
+  );
+  return new GovernanceAPIError(
+    `OpenBox Core answered evaluate without a known verdict (${detail}). This is a ` +
+      "contract violation, not an outage, so it blocks under every onApiError policy."
   );
 }
 
@@ -670,7 +732,6 @@ async function readJsonBody(response: Response): Promise<unknown> {
  */
 function refusalError(refusal: CoreRefusal, cause?: unknown): Error {
   if (cause instanceof Error && (refusal.status === 401 || refusal.status === 403)) {
-    refusedAuthErrors.add(cause);
     return cause;
   }
   const error = new GovernanceRefusalError(refusal.message, {
@@ -694,10 +755,11 @@ function isRetryableEvaluateError(error: unknown): boolean {
   );
 }
 
+/** Timeouts, network errors and 5xx; another 4xx (408/425/429 too) is not retried. */
 function isRetryableOutage(message: string): boolean {
   return (
     /^Governance API unreachable:/.test(message) ||
-    /^Governance API error: HTTP (408|425|429|5\d\d)\b/.test(message)
+    /^Governance API error: HTTP 5\d\d\b/.test(message)
   );
 }
 

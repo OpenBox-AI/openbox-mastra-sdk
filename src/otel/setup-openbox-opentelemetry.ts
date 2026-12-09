@@ -9,11 +9,7 @@ import type {
 } from "@opentelemetry/instrumentation";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
-import {
-  isCoreRefusal,
-  type OpenBoxApiErrorPolicy,
-  type OpenBoxClient
-} from "../client/index.js";
+import type { OpenBoxApiErrorPolicy, OpenBoxClient } from "../client/index.js";
 import {
   getPendingApproval,
   isActivityApproved
@@ -23,9 +19,6 @@ import { OpenBoxSpanProcessor } from "../span/index.js";
 import { llmProviderFromUrl } from "./llm-provider-url.js";
 import {
   ApprovalPendingError,
-  ContractError,
-  GovernanceAPIError,
-  OpenBoxAuthError,
   GovernanceHaltError,
   Verdict,
   WorkflowEventType
@@ -1546,15 +1539,11 @@ async function evaluateHookGovernance(
   try {
     verdict = await hookGovernance.client.evaluate(payload);
   } catch (error) {
-    // Completed hooks are telemetry only; an enforcing hook must propagate
-    // auth/contract failures and Core refusals even under fail_open.
-    if (
-      input.stage === "started" &&
-      (error instanceof OpenBoxAuthError ||
-        error instanceof GovernanceAPIError ||
-        error instanceof ContractError ||
-        isCoreRefusal(error))
-    ) {
+    // A started hook gates the operation. Under fail_open the client never
+    // throws for an outage (it returns null), so anything thrown here is a
+    // refusal, a contract violation or a credential failure: it blocks under
+    // every policy. Completed hooks are telemetry only.
+    if (input.stage === "started") {
       throw error;
     }
     if (hookGovernance.onApiError === "fail_open") {

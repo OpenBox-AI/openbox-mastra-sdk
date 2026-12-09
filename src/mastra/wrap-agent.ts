@@ -13,7 +13,7 @@ import {
   normalizeSpansForGovernance,
   serializeValue
 } from "../governance/activity-runtime.js";
-import { isCoreRefusal, parseApprovalDecision } from "../client/index.js";
+import { parseApprovalDecision } from "../client/index.js";
 import { resolveOpenBoxMultiAgentSessionId } from "../config/index.js";
 import { runWithOpenBoxExecutionContext } from "../governance/context.js";
 import type { GovernanceVerdictResponse } from "../types/index.js";
@@ -21,10 +21,8 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
-  ContractError,
   GovernanceAPIError,
   GovernanceHaltError,
-  OpenBoxAuthError,
   Verdict,
   WorkflowEventType,
   WorkflowSpanBuffer
@@ -2178,6 +2176,7 @@ async function evaluateAgentEvent(
     );
   });
   let resolvedError: unknown = null;
+  let failed = false;
 
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
@@ -2200,6 +2199,7 @@ async function evaluateAgentEvent(
       continue;
     } catch (error) {
       resolvedError = error;
+      failed = true;
       const hasNext = index < candidates.length - 1;
 
       if (hasNext && isRecoverableGovernanceError(error)) {
@@ -2210,20 +2210,14 @@ async function evaluateAgentEvent(
     }
   }
 
-  // WORKFLOW_STARTED and the user_input/resume SIGNAL_RECEIVED calls (all
-  // isGatingEvent=true) gate the operation — their verdict decides whether
-  // the run proceeds — so they must fail CLOSED on an auth/signing/
-  // governance-API/contract error even under the default fail_open policy:
-  // the client already throws loud on these (never a network outage), so
-  // re-swallowing them to `null` (= ALLOW) here would silently bypass
-  // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
-  // hook-evaluator-types.ts). The agent_output signal and WORKFLOW_COMPLETED/
-  // WORKFLOW_FAILED calls (isGatingEvent=false) fire after the run already
-  // finished — telemetry only, nothing left to gate — and follow onApiError;
-  // a fail-open is logged at ERROR. A Core refusal (`isCoreRefusal`) is in
-  // the fail-closed set, so it stops every gating event whatever onApiError
-  // says.
-  if (isGatingEvent && isFailClosedGovernanceError(resolvedError)) {
+  // WorkflowStarted and the user_input/resume signals (isGatingEvent=true)
+  // decide whether the run proceeds. Under fail_open the client never throws
+  // for an outage (it returns null), so anything thrown here is a refusal, a
+  // contract violation or a credential failure: it blocks under every policy.
+  // The agent_output signal and WorkflowCompleted/WorkflowFailed
+  // (isGatingEvent=false) fire after the run finished — telemetry only — and
+  // follow onApiError; a fail-open is logged at ERROR.
+  if (isGatingEvent && failed) {
     throw resolvedError;
   }
 
@@ -2260,22 +2254,6 @@ async function evaluateAgentEvent(
   }
 
   return null;
-}
-
-/**
- * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
- * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error, or a Core refusal, is never a network
- * outage and must fail CLOSED regardless of the configured `onApiError`
- * policy — only a genuine connectivity/outage failure may fail open.
- */
-function isFailClosedGovernanceError(error: unknown): boolean {
-  return (
-    error instanceof OpenBoxAuthError ||
-    error instanceof GovernanceAPIError ||
-    error instanceof ContractError ||
-    isCoreRefusal(error)
-  );
 }
 
 function withMultiAgentSessionId<T extends Record<string, unknown> & {

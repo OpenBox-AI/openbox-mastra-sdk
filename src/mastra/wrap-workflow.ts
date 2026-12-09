@@ -15,7 +15,7 @@ import {
   serializeValue,
   type WorkflowSuspendContext
 } from "../governance/activity-runtime.js";
-import { isCoreRefusal, parseApprovalDecision } from "../client/index.js";
+import { parseApprovalDecision } from "../client/index.js";
 import {
   getOpenBoxExecutionContext,
   mergeOpenBoxEventMetadata,
@@ -26,10 +26,7 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
-  ContractError,
-  GovernanceAPIError,
   GovernanceHaltError,
-  OpenBoxAuthError,
   Verdict,
   WorkflowEventType
 } from "../types/index.js";
@@ -554,17 +551,14 @@ async function evaluateWorkflowEvent(
       ...payload
     });
   } catch (error) {
-    // WORKFLOW_STARTED and the resume SIGNAL_RECEIVED call (both
-    // isGatingEvent=true) gate the operation — their verdict decides whether
-    // the run proceeds — so they must fail CLOSED on an auth/signing/
-    // governance-API/contract error even under the default fail_open policy:
-    // the client already throws loud on these (never a network outage), so
-    // re-swallowing them to `null` (= ALLOW) here would silently bypass
-    // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
-    // hook-evaluator-types.ts). WORKFLOW_COMPLETED/WORKFLOW_FAILED
-    // (isGatingEvent=false) fire after the run already finished: they follow
-    // onApiError, and a fail-open is logged at ERROR.
-    if (isGatingEvent && isFailClosedGovernanceError(error)) {
+    // WorkflowStarted and the resume signal (isGatingEvent=true) decide
+    // whether the run proceeds. Under fail_open the client never throws for an
+    // outage (it returns null), so anything thrown here is a refusal, a
+    // contract violation or a credential failure: it blocks under every
+    // policy. WorkflowCompleted/WorkflowFailed (isGatingEvent=false) fire after
+    // the run finished: they follow onApiError, and a fail-open is logged at
+    // ERROR.
+    if (isGatingEvent) {
       throw error;
     }
 
@@ -595,22 +589,6 @@ async function evaluateWorkflowEvent(
     );
     return null;
   }
-}
-
-/**
- * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
- * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error is never a network outage and must fail
- * CLOSED regardless of the configured `onApiError` policy — only a genuine
- * connectivity/outage failure may fail open.
- */
-function isFailClosedGovernanceError(error: unknown): boolean {
-  return (
-    error instanceof OpenBoxAuthError ||
-    error instanceof GovernanceAPIError ||
-    error instanceof ContractError ||
-    isCoreRefusal(error)
-  );
 }
 
 function serializeError(error: unknown): Record<string, unknown> {
