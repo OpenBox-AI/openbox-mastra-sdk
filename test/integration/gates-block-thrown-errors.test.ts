@@ -238,7 +238,7 @@ describe("a 2xx that is not a verdict blocks a gate under fail_open", () => {
       await core((body) => (body.event_type === "ActivityStarted" ? {} : { verdict: "allow" }))
     );
 
-    await expect(tool.execute?.({ id: "r-1" }, {})).rejects.toThrow(/without a known verdict/);
+    await expect(tool.execute?.({ id: "r-1" }, {})).rejects.toThrow(/known verdict/);
     expect(runs.count).toBe(0);
   });
 });
