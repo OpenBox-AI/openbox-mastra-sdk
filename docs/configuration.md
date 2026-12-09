@@ -26,6 +26,7 @@ The SDK parses configuration through `parseOpenBoxConfig()` and `withOpenBox()`.
 | --- | --- | --- | --- |
 | `apiUrl` | `string` | required | point the SDK at OpenBox Core |
 | `apiKey` | `string` | required | authenticate evaluate and approval calls |
+| `approvalMaxWaitMs` | `number` | unset | hard limit on an inline approval wait; unset waits until Core decides or the approval expires (see Human Approval Behavior) |
 | `agentDid` | `string` | unset | identify the agent for DID-signed OpenBox requests |
 | `agentPrivateKey` | `string` | unset | sign OpenBox requests for agents with signing required |
 | `evaluateMaxRetries` | `number` | `2` | retry transient evaluate failures |
@@ -63,6 +64,7 @@ These environment variables are read during config parsing:
 | `OPENBOX_API_KEY` | OpenBox API key | required |
 | `OPENBOX_AGENT_DID` | DID assigned to this OpenBox agent | unset |
 | `OPENBOX_AGENT_PRIVATE_KEY` | base64 raw Ed25519 seed returned by OpenBox during registration or rotation | unset |
+| `OPENBOX_APPROVAL_MAX_WAIT_MS` | hard limit on an inline approval wait, in milliseconds | unset |
 | `OPENBOX_EVALUATE_MAX_RETRIES` | evaluate retry count | `2` |
 | `OPENBOX_EVALUATE_RETRY_BASE_DELAY_MS` | evaluate retry base delay in milliseconds | `150` |
 | `OPENBOX_GOVERNANCE_TIMEOUT` | OpenBox API timeout in seconds; when unset, the base SDK's `OPENBOX_MASTRA_TIMEOUT_SECONDS` / `OPENBOX_TIMEOUT_SECONDS` apply | `30` |
@@ -250,13 +252,15 @@ When `hitlEnabled` is `true`:
 
 - workflow-backed tools and steps can suspend through Mastra workflow resume paths
 - non-workflow activity execution falls back to inline approval polling
+- agent, workflow and standalone-tool entries wait inline for an approval before they run
 - agent runs poll approval state when resuming governed flows
+- an inline wait lasts until Core decides or the approval's `approval_expiration_time`; `approvalMaxWaitMs` adds an optional hard limit that fails closed (`ApprovalPendingError`), and a 5-minute cap applies only when Core reports no expiry
 
 When `hitlEnabled` is `false`:
 
 - the SDK does not run approval suspension or inline approval polling
 - verdict handling still occurs, but approval-specific runtime behavior is disabled
-- a `require_approval` on a wrapped agent's entry (`WorkflowStarted`, `user_input`, `resume`) stops the agent with `ApprovalPendingError` instead of running it
+- a `require_approval` on an entry (agent, workflow or standalone tool) or on a tool's or step's `ActivityStarted` stops it with `ApprovalPendingError` instead of running it
 
 ## Telemetry Options For Manual Wiring
 

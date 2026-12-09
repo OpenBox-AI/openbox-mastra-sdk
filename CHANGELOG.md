@@ -22,6 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal) is closed with a best-effort `WorkflowFailed`, so Core ends the
   session (`blocked` after a BLOCK) instead of leaving it `pending`. A failed
   close never replaces the stop (PROD-1248).
+- Wrapped workflows (`run.start`, `run.stream`, the resume signal) and a tool
+  called on its own (its `WorkflowStarted`) follow the same entry rules: a
+  `require_approval` waits before any step or tool runs, and a run stopped at
+  its entry is closed with `WorkflowFailed` (PROD-1247, PROD-1248).
+- With `hitlEnabled: false`, a tool or step that gets `require_approval` on
+  `ActivityStarted` no longer runs: `ApprovalPendingError` (PROD-1247).
+- The inline approval wait lasts as long as the approval: until Core approves,
+  rejects or expires it, using the verdict's `approval_expiration_time` (new
+  `GovernanceVerdictResponse.approvalExpirationTime`) and any newer one from a
+  poll. Before, it gave up after a fixed 5 minutes while the approval stayed
+  open. If the expiry passes with no answer the approval ends as expired, never
+  allowed. The new `approvalMaxWaitMs` / `OPENBOX_APPROVAL_MAX_WAIT_MS` sets a
+  hard limit that fails closed with `ApprovalPendingError` (still pending); the
+  5-minute cap only applies when Core reports no expiry (PROD-1246).
 - `require_approval` on the `agent_output` signal is logged at WARN and the
   output is kept: the output already exists, so the approval gates nothing.
 - A deliberate Core refusal (HTTP 401, 402 or 403, or `refusal: true`) blocks
