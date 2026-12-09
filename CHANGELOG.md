@@ -44,8 +44,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new `GovernanceRefusalError` (Core's message, `refusalReason`, `httpStatus`,
   `upgradeUrl`); a 401/403 keeps the base SDK's auth error class (PROD-926).
 - Evaluate outage retries stay inside `governanceTimeout`: the first attempt
-  gets all of it, a retry only what a fast failure left. Before, each retry got
-  a fresh full timeout. Every fail-open is now logged at ERROR (PROD-293).
+  gets all of it, counted from its own request so a slow token or bootstrap
+  never shortens it, and a retry only gets what a fast failure left. Before,
+  each retry got a fresh full timeout. Every fail-open is now logged at ERROR
+  (PROD-293). 408, 425 and 429 are no longer retried; they follow `onApiError`
+  like any other 4xx.
+- Every error the client throws at an enforcing gate (agent, workflow and
+  standalone-tool entries, `ActivityStarted`, started hooks) now blocks under
+  either `onApiError` policy. Before, the gates failed closed only on a fixed
+  list of error classes, so an Okta identity bootstrap that failed or was
+  refused (for example 403 `agent_inactive`) let the operation run under the
+  default `fail_open` (PROD-926; pre-existing).
+- A 2xx evaluate answer without a known verdict (`{}`, `null`, `[]`, an unknown
+  or padded verdict name, a body that is not JSON) blocks under every policy
+  and is logged at ERROR. Before, it was read as ALLOW, even under
+  `fail_closed` (PROD-926; pre-existing).
+- An approval decided before its expiry is approved even when the poll that
+  reads it lands after the expiry (PROD-1246).
+- `run.stream()` stopped at its entry no longer leaves an unhandled promise
+  rejection, which crashed Node by default, and `run.resumeStream()` no longer
+  sends `WorkflowStarted` a second time, which asked for its approval twice
+  (PROD-1247; pre-existing).
+- A resume whose approval was still pending when `approvalMaxWaitMs` ran out
+  polls that same approval on the next resume instead of opening a new one
+  (PROD-1247).
+- A tool or step approval found rejected or expired at resume now closes the
+  run with `WorkflowFailed`, for workflows and agents (PROD-1248; pre-existing).
+- Each workflow step execution (every `.foreach` or loop iteration, every
+  retry) has its own `activity_id`. Before, all executions of a step in one run
+  shared `<workflowId>:<stepId>`, and Core replays its stored verdict for a
+  repeated `activity_id`, so a later iteration could get an earlier
+  iteration's verdict. A resumed execution keeps the `activity_id` it suspended
+  with (PROD-1247; pre-existing).
+- A hook-level approval waited for inline now lets the tool run again once a
+  reviewer approves it; before, the tool failed after the approval. Inside an
+  approved activity a hook's `block` or `halt` now blocks; before, every hook
+  verdict there was ignored (PROD-1247; pre-existing).
 
 ## [2.0.0] - 2026-11-17
 

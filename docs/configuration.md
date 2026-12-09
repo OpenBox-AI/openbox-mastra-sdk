@@ -204,12 +204,15 @@ If you skip `agent_output`, you also suppress the main signal path used for agen
 ## `onApiError`
 
 `onApiError` controls ordinary Core outages (timeouts, network errors, 5xx)
-and request errors (other 4xx). Authentication and workload-acquisition errors
-always throw at enforcing gates, including approval polling, under either
-policy. A rejected workload request is never replayed; its token is invalidated
-and the next operation must acquire a fresh one. v3 redirects and non-retryable
-4xx contract errors also always throw. Completion telemetry remains best effort
-and cannot reopen a blocked gate.
+and request errors (other 4xx). Any error the client throws at an enforcing
+gate blocks it under either policy, including approval polling: authentication
+and signing errors, workload acquisition, an Okta identity bootstrap that fails
+or is refused, a Core refusal, and a 2xx answer without a known verdict (an
+empty or non-JSON body, an unknown verdict name). A rejected workload request
+is never replayed; its token is invalidated and the next operation must acquire
+a fresh one. v3 redirects and non-retryable 4xx contract errors also always
+throw. Completion telemetry remains best effort and cannot reopen a blocked
+gate.
 
 A deliberate Core refusal (HTTP 401, 402 or 403, or a body with
 `refusal: true`, for example `EVALUATION_CAP_REACHED`) is not an outage. It
@@ -219,9 +222,10 @@ Core's message, `refusalReason`, `httpStatus` and `upgradeUrl`; a 401/403 keeps
 the base SDK's auth error class.
 
 Outages are retried up to `evaluateMaxRetries` times, but only inside
-`governanceTimeout`: the first attempt gets the whole timeout, and a retry only
-gets what a fast failure (a reset, a 5xx) left of it. A request error (other
-4xx) is not retried.
+`governanceTimeout`: the first attempt gets the whole timeout, counted from its
+request (identity setup such as a token fetch never shortens it), and a retry
+only gets what a fast failure (a reset, a 5xx) left of it. A request error
+(another 4xx, including 408, 425 and 429) is not retried.
 
 ### `fail_open`
 

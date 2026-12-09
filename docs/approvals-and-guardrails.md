@@ -103,8 +103,19 @@ When a tool or step executes inside a workflow context and OpenBox returns `requ
 - the workflow suspends through Mastra suspend or resume behavior
 - approval context is stored in the approval registry
 - later resume paths emit `SignalReceived` and poll approval status
+- a rejected or expired approval read at resume throws and closes the run with
+  `WorkflowFailed`; a still-pending one throws `ApprovalPendingError` and the
+  run stays open for another resume
 
 This is the preferred path for long-running human review.
+
+Every step execution (each `.foreach` or loop iteration, each retry) has its own
+`activity_id`, so a verdict Core stored for one iteration is never reused for
+another. The execution that resumes a suspension reuses the `activity_id` it
+suspended with, which is stored in the suspend payload as
+`openbox.activityId`. If a step declares a `suspendSchema`, keep
+`openbox.activityId` in it (or allow unknown keys): otherwise a resume handled
+by another process cannot find the approval and asks for it again.
 
 ### Non-Workflow Activity Execution
 
@@ -125,11 +136,20 @@ The wait lasts as long as the approval itself:
 
 Polling starts after 2.5 seconds and backs off exponentially up to 15 seconds.
 
+A hook inside a tool (an HTTP, database or `traced()` call) that gets
+`require_approval` stops the call and the tool waits inline the same way. Once
+a reviewer approves, the tool runs again and the approved call goes through;
+an allow that is not the answer to an approval (no `approval_expiration_time`)
+does not let it through. Inside an activity a human already approved, a
+hook's `require_approval` is not asked again, but a hook's `block` or `halt`
+still stops it.
+
 ## Approval Outcomes
 
 While polling approval status:
 
-- `allow` marks the activity approved and execution continues
+- `allow` marks the activity approved and execution continues, also when the
+  poll that reads it lands after the approval's expiry
 - `block` or `halt` throws `ApprovalRejectedError`
 - expired approval throws `ApprovalExpiredError`
 - missing or temporary approval API failures retry with backoff until the
@@ -164,7 +184,10 @@ workflow, for the `WorkflowStarted` of its one-call run.
   step that gets `require_approval` on `ActivityStarted`.
 
 Each entry event carries its own `activity_id`, which is what the approval poll
-looks up.
+looks up. When `approvalMaxWaitMs` runs out on a resume signal's approval, the
+run stays open; the next resume with the same resume data polls that same
+approval again instead of sending a new signal, so the reviewer's decision on
+it still counts. `resumeStream()` does not send `WorkflowStarted` again.
 
 A run stopped at its entry is closed with a best-effort `WorkflowFailed`, so the
 session ends (`blocked` after a BLOCK) instead of staying `pending`. A failed
