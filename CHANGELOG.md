@@ -48,7 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never shortens it, and a retry only gets what a fast failure left. Before,
   each retry got a fresh full timeout. Every fail-open is now logged at ERROR
   (PROD-293). 408, 425 and 429 are no longer retried; they follow `onApiError`
-  like any other 4xx.
+  like any other 4xx. Every attempt of one evaluate sends the same
+  `Idempotency-Key` and `X-Request-ID`, so Core replays its first verdict and
+  meters the evaluate once; before, Core counted each attempt (PROD-293).
 - Every error the client throws at an enforcing gate (agent, workflow and
   standalone-tool entries, `ActivityStarted`, started hooks) now blocks under
   either `onApiError` policy. Before, the gates failed closed only on a fixed

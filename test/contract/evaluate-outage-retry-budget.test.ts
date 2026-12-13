@@ -93,3 +93,46 @@ describe("OpenBoxClient.evaluate outages (fail_open)", () => {
     );
   });
 });
+
+describe("OpenBoxClient.evaluate retry identity", () => {
+  it("sends one X-Request-ID and Idempotency-Key on every attempt, so Core meters the evaluate once", async () => {
+    const seen: Array<{ idempotencyKey: string | null; requestId: string | null }> = [];
+    let calls = 0;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.endsWith("/governance/evaluate")) {
+        return new Response("{}", { status: 404 });
+      }
+      const headers = new Headers(init?.headers);
+      seen.push({
+        idempotencyKey: headers.get("idempotency-key"),
+        requestId: headers.get("x-request-id")
+      });
+      calls += 1;
+      return calls === 1 || calls === 2
+        ? new Response(JSON.stringify({ message: "down" }), { status: 503 })
+        : new Response(JSON.stringify({ verdict: "allow" }), { status: 200 });
+    };
+    const client = new OpenBoxClient({
+      apiKey: "obx_test_request_id",
+      apiUrl: "http://127.0.0.1:9",
+      evaluateMaxRetries: 2,
+      evaluateRetryBaseDelayMs: 1,
+      fetch: fetchImpl,
+      onApiError: "fail_open",
+      timeoutSeconds: 5
+    });
+
+    await client.evaluate({ event_type: "WorkflowStarted" });
+    await client.evaluate({ event_type: "WorkflowStarted" });
+
+    expect(seen).toHaveLength(4);
+    const first = seen[0]!;
+    expect(first.requestId).toBeTruthy();
+    expect(first.idempotencyKey).toBe(first.requestId);
+    expect(seen.slice(0, 3)).toEqual([first, first, first]);
+    // A new evaluate is a new request.
+    expect(seen[3]!.requestId).toBeTruthy();
+    expect(seen[3]!.requestId).not.toBe(first.requestId);
+  });
+});

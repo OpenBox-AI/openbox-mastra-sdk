@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 
 import { OpenBoxClient as BaseOpenBoxClient } from "@openbox-ai/openbox-sdk/client";
 import type { JsonValue } from "@openbox-ai/openbox-sdk";
@@ -101,6 +102,13 @@ export class OpenBoxClient {
         // setup (a token or bootstrap fetch) never shortens the first attempt:
         // it keeps the base SDK's full timeout. A retry gets what is left.
         const budget = call.budget;
+        if (budget) {
+          // One ID for every attempt of an evaluate: Core replays its first
+          // verdict (Idempotency-Key) and meters it once (X-Request-ID; without
+          // it Core mints one per attempt). Not part of the AIP signature.
+          headers.set("Idempotency-Key", budget.requestId);
+          headers.set("X-Request-ID", budget.requestId);
+        }
         let signal = init?.signal;
         if (budget && budget.deadline === undefined) {
           budget.deadline = performance.now() + this.timeoutSeconds * 1000;
@@ -163,7 +171,7 @@ export class OpenBoxClient {
     // all of it, a retry only what a fast failure left. Then `onApiError`.
     // A credential failure (token, bootstrap, signing) throws from the base
     // SDK before any request; every gate blocks on a thrown error.
-    const budget: RetryBudget = {};
+    const budget: RetryBudget = { requestId: randomUUID() };
     for (let attempt = 0; ; attempt += 1) {
       const call: CoreCall = { budget };
       let result: Awaited<ReturnType<BaseOpenBoxClient["evaluate"]>>;
@@ -621,6 +629,8 @@ interface CoreCall {
 interface RetryBudget {
   /** `performance.now()` deadline, set when the first governance request goes out. */
   deadline?: number;
+  /** Sent as Idempotency-Key and X-Request-ID on every attempt. */
+  requestId: string;
 }
 
 interface CoreRefusal {
