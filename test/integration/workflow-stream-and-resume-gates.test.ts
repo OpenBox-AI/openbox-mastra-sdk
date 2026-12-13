@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   ApprovalPendingError,
   ApprovalRejectedError,
+  GovernanceHaltError,
   OpenBoxClient,
   OpenBoxSpanProcessor,
   parseOpenBoxConfig,
@@ -233,6 +234,42 @@ describe("run.resume of a suspended step approval", () => {
       run_id: run.runId
     });
   });
+});
+
+describe("run.resume when Core stops the resume signal", () => {
+  it.each(["block", "halt"] as const)(
+    "a %s on the resume signal stops the resume, never runs the step, and closes the run",
+    async (verdict) => {
+      const { core, ...options } = await governed({
+        approval: () => ({ verdict: "allow" }),
+        evaluate: (body) =>
+          body.event_type === "SignalReceived"
+            ? { reason: "resume not allowed", verdict }
+            : stepGate(body)
+      });
+      const stepGate = stepNeedsApproval();
+      const { mastra, steps } = oneStep(options);
+      const run = await mastra.getWorkflow("gated").createRun();
+      expect((await run.start({ inputData: { value: "hi" } })).status).toBe("suspended");
+
+      await expect(
+        run.resume({ resumeData: {}, step: "gated-step" })
+      ).rejects.toBeInstanceOf(GovernanceHaltError);
+
+      expect(steps.count).toBe(0);
+      expect(polls(core)).toHaveLength(0);
+      expect(evaluated(core).map((e) => e.event_type)).toEqual([
+        "WorkflowStarted",
+        "ActivityStarted",
+        "SignalReceived",
+        "WorkflowFailed"
+      ]);
+      expect(evaluated(core)[3]).toMatchObject({
+        error: { message: expect.stringContaining("resume not allowed"), type: "GovernanceHaltError" },
+        run_id: run.runId
+      });
+    }
+  );
 });
 
 describe("step activity_id", () => {
