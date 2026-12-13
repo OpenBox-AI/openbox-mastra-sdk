@@ -2,6 +2,8 @@ export interface PendingApprovalEntry {
   activityId: string;
   activityType: string;
   approvalId?: string | undefined;
+  // Set when a hook asked: the approval then covers that hook only (hookApprovalKey).
+  hookKey?: string | undefined;
   requestedAt: string;
   runId: string;
   workflowId: string;
@@ -36,7 +38,73 @@ export function isActivityApproved(runId: string, activityId: string): boolean {
 }
 
 export function clearActivityApproval(runId: string, activityId: string): void {
-  approvedActivities.delete(toApprovedActivityKey(runId, activityId));
+  const key = toApprovedActivityKey(runId, activityId);
+  approvedActivities.delete(key);
+  hookApprovalRequests.delete(key);
+  hookApprovalGrants.delete(key);
+}
+
+// A hook's approval covers that one operation, once, like Core's span-level
+// grant (the approved span's fingerprint, single use). Marking the activity
+// approved instead would let every other hook of the rerun through unasked.
+// Keyed per run and activity: the hook that asked, then the approved one.
+const hookApprovalRequests = new Map<string, string>();
+const hookApprovalGrants = new Map<string, string>();
+
+/** The operation a hook span performs, without its ids, times or results. */
+export function hookApprovalKey(span: Record<string, unknown>): string {
+  return JSON.stringify(
+    [
+      "semantic_type", "hook_type", "name",
+      "http_method", "http_url", "request_body",
+      "db_system", "db_name", "db_operation", "db_statement",
+      "file_path", "file_mode", "file_operation",
+      "function", "module", "args"
+    ].map(field => span[field] ?? null)
+  );
+}
+
+export function rememberHookApprovalRequest(
+  runId: string,
+  activityId: string,
+  hookKey: string
+): void {
+  hookApprovalRequests.set(toApprovedActivityKey(runId, activityId), hookKey);
+}
+
+export function takeHookApprovalRequest(
+  runId: string,
+  activityId: string
+): string | undefined {
+  const key = toApprovedActivityKey(runId, activityId);
+  const hookKey = hookApprovalRequests.get(key);
+  hookApprovalRequests.delete(key);
+  return hookKey;
+}
+
+export function grantHookApproval(
+  runId: string,
+  activityId: string,
+  hookKey: string
+): void {
+  hookApprovalGrants.set(toApprovedActivityKey(runId, activityId), hookKey);
+}
+
+/** True once for the approved hook's operation; the grant is then spent. */
+export function consumeHookApproval(
+  runId: string,
+  activityId: string,
+  span: Record<string, unknown>
+): boolean {
+  const key = toApprovedActivityKey(runId, activityId);
+  const granted = hookApprovalGrants.get(key);
+
+  if (granted === undefined || granted !== hookApprovalKey(span)) {
+    return false;
+  }
+
+  hookApprovalGrants.delete(key);
+  return true;
 }
 
 // The activity id a workflow step suspended with, so the resumed execution of

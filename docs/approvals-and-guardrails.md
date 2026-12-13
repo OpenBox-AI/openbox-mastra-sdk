@@ -138,11 +138,14 @@ Polling starts after 2.5 seconds and backs off exponentially up to 15 seconds.
 
 A hook inside a tool (an HTTP, database or `traced()` call) that gets
 `require_approval` stops the call and the tool waits inline the same way. Once
-a reviewer approves, the tool runs again and the approved call goes through;
-an allow that is not the answer to an approval (no `approval_expiration_time`)
-does not let it through. Inside an activity a human already approved, a
-hook's `require_approval` is not asked again, but a hook's `block` or `halt`
-still stops it.
+a reviewer approves, the tool runs again and the approved call goes through
+once, as Core's own grant for a hook approval covers only the approved
+operation, once. Any other call in that rerun that gets `require_approval`
+(or the same call made a second time) is not covered: the tool stops with
+`ApprovalPendingError`. An allow that is not the answer to an approval (no
+`approval_expiration_time`) does not let it through. Inside an activity whose
+own `ActivityStarted` a human approved, a hook's `require_approval` is not
+asked again, but a hook's `block` or `halt` still stops it.
 
 ## Approval Outcomes
 

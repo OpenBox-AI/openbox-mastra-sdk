@@ -34,10 +34,12 @@ import {
   clearActivityApproval,
   clearPendingApproval,
   getPendingApproval,
+  grantHookApproval,
   isActivityApproved,
   markActivityApproved,
   rememberSuspendedActivity,
-  setPendingApproval
+  setPendingApproval,
+  takeHookApprovalRequest
 } from "./approval-registry.js";
 
 export interface WorkflowSuspendContext {
@@ -375,6 +377,17 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
             throw caughtError;
           }
 
+          // The approval covers that hook only. With no hook request recorded
+          // for this activity (a nested activity's own error) nothing waits.
+          const hookKey = takeHookApprovalRequest(
+            descriptor.runId,
+            descriptor.activityId
+          );
+
+          if (hookKey === undefined) {
+            throw caughtError;
+          }
+
           const approvalPayload = {
             openbox: {
               activityId: descriptor.activityId,
@@ -392,6 +405,7 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
             activityId: descriptor.activityId,
             activityType: descriptor.activityType,
             approvalId: undefined,
+            hookKey,
             requestedAt: approvalPayload.openbox.requestedAt,
             runId: descriptor.runId,
             workflowId: descriptor.workflowId,
@@ -408,7 +422,9 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
           const approval = await waitForApprovalInline(
             dependencies,
             descriptor,
-            caughtError.message
+            caughtError.message,
+            undefined,
+            hookKey
           );
 
           // Run the activity once more only on a decided approval. An allow
@@ -423,8 +439,9 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
             );
           }
 
-          // Approved: the hook that asked is skipped on the rerun (the activity
-          // is marked approved); a hook BLOCK or HALT still blocks.
+          // Approved: on the rerun only the hook that asked is let through,
+          // once. Any other hook that needs approval fails closed (its poll would
+          // read this same activity_id), and a hook BLOCK or HALT still blocks.
           dependencies.spanProcessor.clearActivityAbort(
             descriptor.workflowId,
             descriptor.activityId
@@ -703,7 +720,7 @@ export async function checkPendingApprovalOnResume(
   const verdict = parseApprovalDecision(approval);
 
   if (verdict === Verdict.ALLOW) {
-    markActivityApproved(pending.runId, pending.activityId);
+    approve(pending.runId, pending.activityId, pending.hookKey);
     clearPendingApproval(runId);
     return;
   }
@@ -744,7 +761,8 @@ async function waitForApprovalInline(
   dependencies: ActivityRuntimeDependencies,
   descriptor: ReturnType<typeof resolveActivityDescriptor>,
   reason: string | undefined,
-  expiresAt?: string
+  expiresAt?: string,
+  hookKey?: string
 ): Promise<ApprovalPollResponse> {
   const inflightKey = `${descriptor.runId}::${descriptor.activityId}`;
   const existingWait = inflightInlineApprovalWaits.get(inflightKey);
@@ -765,7 +783,7 @@ async function waitForApprovalInline(
         { timeoutMs: dependencies.config.approvalMaxWaitMs },
         expiresAt
       );
-      markActivityApproved(descriptor.runId, descriptor.activityId);
+      approve(descriptor.runId, descriptor.activityId, hookKey);
       clearPendingApproval(descriptor.runId);
       return approval;
     } catch (error) {
@@ -786,6 +804,18 @@ async function waitForApprovalInline(
     return await waitPromise;
   } finally {
     inflightInlineApprovalWaits.delete(inflightKey);
+  }
+}
+
+/**
+ * Record an approval: a hook's covers that hook's operation once; one the
+ * activity's own ActivityStarted asked for covers the whole activity.
+ */
+function approve(runId: string, activityId: string, hookKey: string | undefined): void {
+  if (hookKey === undefined) {
+    markActivityApproved(runId, activityId);
+  } else {
+    grantHookApproval(runId, activityId, hookKey);
   }
 }
 

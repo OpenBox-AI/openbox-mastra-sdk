@@ -11,8 +11,11 @@ import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
 import type { OpenBoxApiErrorPolicy, OpenBoxClient } from "../client/index.js";
 import {
+  consumeHookApproval,
   getPendingApproval,
-  isActivityApproved
+  hookApprovalKey,
+  isActivityApproved,
+  rememberHookApprovalRequest
 } from "../governance/approval-registry.js";
 import { getOpenBoxExecutionContext } from "../governance/context.js";
 import { OpenBoxSpanProcessor } from "../span/index.js";
@@ -1562,6 +1565,16 @@ async function evaluateHookGovernance(
     );
   }
 
+  // An approved hook's grant is spent by its first matching operation,
+  // whatever Core answers for it now (Core spends its own grant the same way).
+  const hookApproved =
+    input.stage === "started" &&
+    consumeHookApproval(
+      activityContext.runId,
+      activityContext.activityId,
+      hookSpanForPayload
+    );
+
   if (
     !verdict ||
     (!Verdict.shouldStop(verdict.verdict) &&
@@ -1570,10 +1583,13 @@ async function evaluateHookGovernance(
     return;
   }
 
-  // Inside an activity a human already approved, a nested REQUIRE_APPROVAL
-  // would ask for the same operation twice: skip it. A BLOCK or HALT from the
-  // hook still blocks.
-  if (parentActivityApproved && Verdict.requiresApproval(verdict.verdict)) {
+  // A REQUIRE_APPROVAL a human already answered is not asked twice: inside an
+  // activity whose own ActivityStarted was approved (any hook), or for the one
+  // hook operation that was approved. A BLOCK or HALT from the hook still blocks.
+  if (
+    Verdict.requiresApproval(verdict.verdict) &&
+    (parentActivityApproved || hookApproved)
+  ) {
     return;
   }
 
@@ -1590,6 +1606,11 @@ async function evaluateHookGovernance(
   );
 
   if (Verdict.requiresApproval(verdict.verdict)) {
+    rememberHookApprovalRequest(
+      activityContext.runId,
+      activityContext.activityId,
+      hookApprovalKey(hookSpanForPayload)
+    );
     throw new ApprovalPendingError(reason);
   }
 

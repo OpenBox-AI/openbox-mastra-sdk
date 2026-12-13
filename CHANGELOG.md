@@ -79,9 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   iteration's verdict. A resumed execution keeps the `activity_id` it suspended
   with (PROD-1247; pre-existing).
 - A hook-level approval waited for inline now lets the tool run again once a
-  reviewer approves it; before, the tool failed after the approval. Inside an
-  approved activity a hook's `block` or `halt` now blocks; before, every hook
-  verdict there was ignored (PROD-1247; pre-existing).
+  reviewer approves it; before, the tool failed after the approval. The
+  approval covers only the hook operation it was granted for, once (inline and
+  on a workflow resume), like Core's span-level grant: another hook in the
+  rerun that needs approval stops the tool with `ApprovalPendingError`. Inside
+  an activity whose own `ActivityStarted` was approved a hook's `block` or
+  `halt` now blocks; before, every hook verdict there was ignored (PROD-1247;
+  pre-existing).
 
 ## [2.0.0] - 2026-11-17
 
