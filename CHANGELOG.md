@@ -77,7 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shared `<workflowId>:<stepId>`, and Core replays its stored verdict for a
   repeated `activity_id`, so a later iteration could get an earlier
   iteration's verdict. A resumed execution keeps the `activity_id` it suspended
-  with (PROD-1247; pre-existing).
+  with (PROD-1247; pre-existing). A wrapped tool executed inside a wrapped
+  step (or another wrapped tool) also gets its own `activity_id`; before, it
+  reused the enclosing step's, so Core could answer the tool with the step's
+  stored verdict and the tool's cleanup cleared the step's approval and abort
+  state (pre-existing).
 - A hook-level approval waited for inline now lets the tool run again once a
   reviewer approves it; before, the tool failed after the approval. The
   approval covers only the hook operation it was granted for, once (inline and

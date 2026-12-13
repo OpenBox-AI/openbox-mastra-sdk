@@ -1032,11 +1032,16 @@ function resolveActivityDescriptor(
     activeContext?.workflowId ??
     `tool:${type}`;
   const workflowType = activeContext?.workflowType ?? workflowId;
+  // The active context's activityId belongs to the enclosing activity (a step
+  // or tool this one runs inside). Core replays a stored verdict by
+  // activity_id, so a nested activity inheriting it would get that verdict
+  // and share its approval and abort state: it gets its own id instead.
   const activityId =
     runtimeContext.agent?.toolCallId ??
     runtimeContext.workflow?.activityId ??
-    activeContext?.activityId ??
-    `${workflowId}:${type}`;
+    (activeContext?.activityId
+      ? `${activeContext.activityId}:${type}:${randomUUID()}`
+      : `${workflowId}:${type}`);
 
   return {
     activityId,

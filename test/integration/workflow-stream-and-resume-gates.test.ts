@@ -1,5 +1,6 @@
 import { Mastra } from "@mastra/core";
 import { InMemoryStore } from "@mastra/core/storage";
+import { createTool } from "@mastra/core/tools";
 import { createStep, createWorkflow } from "@mastra/core/workflows";
 import { z } from "zod";
 
@@ -9,6 +10,7 @@ import {
   OpenBoxClient,
   OpenBoxSpanProcessor,
   parseOpenBoxConfig,
+  wrapTool,
   wrapWorkflow
 } from "../../src/index.js";
 import { useFastApprovalPolls } from "../helpers/fast-approval-polls.js";
@@ -260,6 +262,52 @@ describe("step activity_id", () => {
     const started = evaluated(core).filter((e) => e.event_type === "ActivityStarted");
     expect(started.map((e) => e.activity_input)).toEqual([{ amount: 5 }, { amount: 50_000 }]);
     expect(started[0]?.activity_id).not.toBe(started[1]?.activity_id);
+    const completed = evaluated(core).filter((e) => e.event_type === "ActivityCompleted");
+    expect(new Set(completed.map((e) => e.activity_id))).toEqual(
+      new Set(started.map((e) => e.activity_id))
+    );
+  });
+  it("is the tool's own when a wrapped tool runs inside a wrapped step", async () => {
+    const { core, ...options } = await governed({ evaluate: () => ({ verdict: "allow" }) });
+    const wire = wrapTool(
+      createTool({
+        description: "Wire money",
+        id: "wire-money",
+        inputSchema: z.object({ amount: z.number() }),
+        outputSchema: z.object({ ok: z.boolean() }),
+        async execute() {
+          return { ok: true };
+        }
+      }),
+      options
+    );
+    const pay = createStep({
+      execute: async ({ inputData }) =>
+        (await wire.execute?.({ amount: inputData.amount }, {})) as { ok: boolean },
+      id: "pay-step",
+      inputSchema: z.object({ amount: z.number() }),
+      outputSchema: z.object({ ok: z.boolean() })
+    });
+    const workflow = wrapWorkflow(
+      createWorkflow({
+        id: "pay-wf",
+        inputSchema: z.object({ amount: z.number() }),
+        outputSchema: z.object({ ok: z.boolean() })
+      })
+        .then(pay)
+        .commit(),
+      options
+    );
+    const mastra = new Mastra({ storage: new InMemoryStore(), workflows: { pay: workflow } });
+    const run = await mastra.getWorkflow("pay").createRun();
+
+    expect((await run.start({ inputData: { amount: 50_000 } })).status).toBe("success");
+
+    const started = evaluated(core).filter((e) => e.event_type === "ActivityStarted");
+    expect(started.map((e) => e.activity_type)).toEqual(["payStep", "wireMoney"]);
+    expect(started.map((e) => e.run_id)).toEqual([run.runId, run.runId]);
+    expect(started[1]?.activity_id).not.toBe(started[0]?.activity_id);
+    // Each ActivityCompleted closes its own activity.
     const completed = evaluated(core).filter((e) => e.event_type === "ActivityCompleted");
     expect(new Set(completed.map((e) => e.activity_id))).toEqual(
       new Set(started.map((e) => e.activity_id))
