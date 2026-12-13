@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { ToolExecutionContext } from "@mastra/core/tools";
 
-import type { OpenBoxClient } from "../client/index.js";
+import {
+  parseApprovalDecision,
+  type ApprovalPollResponse,
+  type OpenBoxClient
+} from "../client/index.js";
 import {
   resolveOpenBoxMultiAgentSessionId,
   type OpenBoxConfig
@@ -14,12 +18,9 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
-  ContractError,
-  GovernanceAPIError,
   GovernanceVerdictResponse,
   GovernanceHaltError,
   GuardrailsValidationError,
-  OpenBoxAuthError,
   Verdict,
   WorkflowEventType,
   WorkflowSpanBuffer
@@ -32,12 +33,18 @@ import {
 import {
   clearActivityApproval,
   clearPendingApproval,
+  getPendingApproval,
+  grantHookApproval,
   isActivityApproved,
   markActivityApproved,
-  setPendingApproval
+  rememberSuspendedActivity,
+  setPendingApproval,
+  takeHookApprovalRequest
 } from "./approval-registry.js";
 
 export interface WorkflowSuspendContext {
+  /** This step execution's activity_id (unique per execution, reused on resume). */
+  activityId?: string | undefined;
   runId: string;
   setState: (state: unknown) => void | Promise<void>;
   state: unknown;
@@ -98,16 +105,38 @@ export async function executeGovernedActivity<TInput, TOutput>(
   };
 
   if (dependencies.config.sendStartEvent) {
-    const startVerdict = await evaluateActivityEvent(
-      dependencies,
-      { event_type: WorkflowEventType.WORKFLOW_STARTED, ...runFields },
-      true
-    );
+    const activityId = randomUUID();
 
-    if (startVerdict && Verdict.shouldStop(startVerdict.verdict)) {
-      throw new GovernanceHaltError(
-        startVerdict.reason ?? "Tool blocked by governance"
+    try {
+      const startVerdict = await evaluateActivityEvent(
+        dependencies,
+        {
+          activity_id: activityId,
+          event_type: WorkflowEventType.WORKFLOW_STARTED,
+          ...runFields
+        },
+        true
       );
+
+      await enforceEntryVerdict(startVerdict, {
+        activityId,
+        client: dependencies.client,
+        config: dependencies.config,
+        label: "Tool",
+        runId: runContext.runId,
+        workflowId
+      });
+    } catch (error) {
+      await closeStoppedRun(
+        () =>
+          evaluateActivityEvent(dependencies, {
+            error: serializeError(error),
+            event_type: WorkflowEventType.WORKFLOW_FAILED,
+            ...runFields
+          }),
+        runContext.runId
+      );
+      throw error;
     }
   }
 
@@ -243,6 +272,17 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
     ) as TInput;
   }
 
+  // With HITL off nothing waits for the approval, so the tool must not run.
+  if (
+    !dependencies.config.hitlEnabled &&
+    Verdict.requiresApproval(startVerdict?.verdict ?? Verdict.ALLOW)
+  ) {
+    throw approvalNotAwaitedError(
+      `tool ${descriptor.activityType}`,
+      startVerdict?.reason
+    );
+  }
+
   if (
     dependencies.config.hitlEnabled &&
     Verdict.requiresApproval(startVerdict?.verdict ?? Verdict.ALLOW)
@@ -273,10 +313,16 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
     const workflowSuspend = runtimeContext.workflow?.suspend;
 
     if (workflowSuspend) {
+      rememberSuspendedActivity(descriptor.runId, type, descriptor.activityId);
       return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
     }
 
-    await waitForApprovalInline(dependencies.client, descriptor, startVerdict?.reason);
+    await waitForApprovalInline(
+      dependencies,
+      descriptor,
+      startVerdict?.reason,
+      startVerdict?.approvalExpirationTime
+    );
   }
 
   return runWithOpenBoxExecutionContext(
@@ -298,8 +344,8 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
       let output: TOutput | undefined;
       const activityStartMs = Date.now();
 
-      try {
-        output = await trace
+      const runActivity = () =>
+        trace
           .getTracer("openbox.mastra")
           .startActiveSpan(`activity.${descriptor.activityType}`, async activeSpan => {
             activeSpan.setAttribute("openbox.workflow_id", descriptor.workflowId);
@@ -318,11 +364,30 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
               activeSpan.end();
             }
           });
-      } catch (caughtError) {
-        if (
-          caughtError instanceof ApprovalPendingError &&
-          dependencies.config.hitlEnabled
-        ) {
+
+      try {
+        try {
+          output = await runActivity();
+        } catch (caughtError) {
+          // A hook inside the activity asked for approval (ApprovalPendingError).
+          if (
+            !(caughtError instanceof ApprovalPendingError) ||
+            !dependencies.config.hitlEnabled
+          ) {
+            throw caughtError;
+          }
+
+          // The approval covers that hook only. With no hook request recorded
+          // for this activity (a nested activity's own error) nothing waits.
+          const hookKey = takeHookApprovalRequest(
+            descriptor.runId,
+            descriptor.activityId
+          );
+
+          if (hookKey === undefined) {
+            throw caughtError;
+          }
+
           const approvalPayload = {
             openbox: {
               activityId: descriptor.activityId,
@@ -340,6 +405,7 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
             activityId: descriptor.activityId,
             activityType: descriptor.activityType,
             approvalId: undefined,
+            hookKey,
             requestedAt: approvalPayload.openbox.requestedAt,
             runId: descriptor.runId,
             workflowId: descriptor.workflowId,
@@ -349,16 +415,40 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
           const workflowSuspend = runtimeContext.workflow?.suspend;
 
           if (workflowSuspend) {
+            rememberSuspendedActivity(descriptor.runId, type, descriptor.activityId);
             return (await workflowSuspend(approvalPayload)) as TOutput | undefined;
           }
 
-          await waitForApprovalInline(
-            dependencies.client,
+          const approval = await waitForApprovalInline(
+            dependencies,
             descriptor,
-            caughtError.message
+            caughtError.message,
+            undefined,
+            hookKey
           );
-        }
 
+          // Run the activity once more only on a decided approval. An allow
+          // without `approval_expiration_time` is the activity's own verdict
+          // (Core looks the approval up by activity_id), not an answer to the
+          // hook's request, so it must not let the operation through.
+          if (typeof approval.approval_expiration_time !== "string") {
+            throw new ApprovalPendingError(
+              `Approval for activity ${descriptor.activityType} was not decided on the ` +
+                "OpenBox platform (the answer carries no approval_expiration_time); " +
+                `failing closed, the operation did not run. ${caughtError.message}`
+            );
+          }
+
+          // Approved: on the rerun only the hook that asked is let through,
+          // once. Any other hook that needs approval fails closed (its poll would
+          // read this same activity_id), and a hook BLOCK or HALT still blocks.
+          dependencies.spanProcessor.clearActivityAbort(
+            descriptor.workflowId,
+            descriptor.activityId
+          );
+          output = await runActivity();
+        }
+      } catch (caughtError) {
         error = serializeError(caughtError);
         throw caughtError;
       } finally {
@@ -467,7 +557,192 @@ async function executeGovernedActivityInRun<TInput, TOutput>({
   );
 }
 
-const inflightInlineApprovalWaits = new Map<string, Promise<void>>();
+const inflightInlineApprovalWaits = new Map<string, Promise<ApprovalPollResponse>>();
+
+/**
+ * Enforce the verdict of a run's entry event (WorkflowStarted, or the signal
+ * that starts or resumes the run) before the run does anything. BLOCK/HALT
+ * throw `GovernanceHaltError`. REQUIRE_APPROVAL waits here with the inline
+ * approval poll, so nothing runs while it is pending; an approval lets the run
+ * continue, a rejection throws `ApprovalRejectedError` and an expiry
+ * `ApprovalExpiredError`. With `hitlEnabled: false` nothing waits, so it fails
+ * closed with `ApprovalPendingError`. The entry event must have carried
+ * `activityId`: Core's approval poll looks the approval up by it.
+ */
+export async function enforceEntryVerdict(
+  verdict: GovernanceVerdictResponse | null,
+  entry: {
+    activityId: string;
+    client: OpenBoxClient;
+    config: Pick<OpenBoxConfig, "approvalMaxWaitMs" | "hitlEnabled">;
+    /** "Agent", "Workflow" or "Tool", for the error messages. */
+    label: string;
+    runId: string;
+    workflowId: string;
+  }
+): Promise<void> {
+  if (!verdict) {
+    return;
+  }
+
+  if (Verdict.shouldStop(verdict.verdict)) {
+    throw new GovernanceHaltError(
+      verdict.reason ?? `${entry.label} blocked by governance`
+    );
+  }
+
+  if (!Verdict.requiresApproval(verdict.verdict)) {
+    return;
+  }
+
+  if (!entry.config.hitlEnabled) {
+    throw approvalNotAwaitedError(
+      `${entry.label.toLowerCase()} ${entry.workflowId}`,
+      verdict.reason
+    );
+  }
+
+  await new MastraFrameworkAdapter({ client: entry.client }).waitForApproval(
+    entry.workflowId,
+    entry.runId,
+    entry.activityId,
+    verdict.reason,
+    { timeoutMs: entry.config.approvalMaxWaitMs },
+    verdict.approvalExpirationTime
+  );
+}
+
+/** REQUIRE_APPROVAL while `hitlEnabled` is false: nothing waits, so nothing runs. */
+export function approvalNotAwaitedError(
+  subject: string,
+  reason: string | undefined
+): ApprovalPendingError {
+  return new ApprovalPendingError(
+    `Approval required before ${subject} can run, and hitlEnabled is false, ` +
+      "so the SDK does not wait for it" +
+      (reason ? `: ${reason}` : "")
+  );
+}
+
+/**
+ * Close a run stopped at its entry with WorkflowFailed (`send`), so Core ends
+ * the session (`blocked` after a BLOCK) instead of leaving it pending. Best
+ * effort: a failed send is logged and never replaces the stop.
+ */
+export async function closeStoppedRun(
+  send: () => Promise<unknown>,
+  runId: string
+): Promise<void> {
+  try {
+    await send();
+  } catch (closeError) {
+    console.warn(
+      `[openbox-sdk] Could not close the stopped run ${runId}: ` +
+        (closeError instanceof Error ? closeError.message : String(closeError))
+    );
+  }
+}
+
+/**
+ * A resume approval still pending when the wait limit ran out, kept per run so
+ * the next resume polls that same approval (same activity_id) instead of
+ * sending a new signal that opens a second one. Reused only for the same
+ * signal arguments: other resume data needs its own review.
+ * ponytail: in-process only; a resume in another process sends a new signal.
+ */
+const keptResumeApprovals = new Map<
+  string,
+  { activityId: string; argsKey: string; verdict: GovernanceVerdictResponse }
+>();
+
+/**
+ * Send a resume signal (`send`, with the activity_id to use) and enforce its
+ * verdict like any entry (`enforceEntryVerdict`), or wait again on the
+ * approval an earlier resume of this run left pending.
+ */
+export async function enforceResumeEntry(
+  send: (activityId: string) => Promise<GovernanceVerdictResponse | null>,
+  entry: Omit<Parameters<typeof enforceEntryVerdict>[1], "activityId"> & {
+    signalArgs: unknown;
+  }
+): Promise<void> {
+  const argsKey = JSON.stringify(entry.signalArgs ?? null);
+  const kept = keptResumeApprovals.get(entry.runId);
+  keptResumeApprovals.delete(entry.runId);
+  const reuse = kept?.argsKey === argsKey ? kept : undefined;
+  const activityId = reuse?.activityId ?? randomUUID();
+  const verdict = reuse?.verdict ?? (await send(activityId));
+
+  try {
+    await enforceEntryVerdict(verdict, { ...entry, activityId });
+  } catch (error) {
+    // The wait limit ran out: the approval is still open on the platform.
+    if (
+      error instanceof ApprovalPendingError &&
+      entry.config.hitlEnabled &&
+      verdict
+    ) {
+      keptResumeApprovals.set(entry.runId, { activityId, argsKey, verdict });
+    }
+    throw error;
+  }
+}
+
+/**
+ * At resume, poll once for the tool or step approval the run suspended on.
+ * Approved: the activity is marked approved. Rejected or expired: throws, and
+ * the caller closes the run. Still pending, or the poll failed:
+ * `ApprovalPendingError`, and the run stays open for another resume.
+ */
+export async function checkPendingApprovalOnResume(
+  client: OpenBoxClient,
+  runId: string
+): Promise<void> {
+  const pending = getPendingApproval(runId);
+
+  if (!pending) {
+    return;
+  }
+
+  const approval = await client.pollApproval({
+    activityId: pending.activityId,
+    runId: pending.runId,
+    workflowId: pending.workflowId
+  });
+
+  if (!approval) {
+    throw new ApprovalPendingError("Failed to check approval status, retrying...");
+  }
+
+  // Strict decision parsing at the human-approval trust boundary; the
+  // decision is read before `expired` (an approval granted in time stays
+  // approved when it is read after its expiry).
+  const verdict = parseApprovalDecision(approval);
+
+  if (verdict === Verdict.ALLOW) {
+    approve(pending.runId, pending.activityId, pending.hookKey);
+    clearPendingApproval(runId);
+    return;
+  }
+
+  if (approval.expired) {
+    clearPendingApproval(runId);
+    throw new ApprovalExpiredError(
+      `Approval expired for activity ${pending.activityType}`
+    );
+  }
+
+  if (verdict !== null && Verdict.shouldStop(verdict)) {
+    clearPendingApproval(runId);
+    throw new ApprovalRejectedError(
+      `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
+    );
+  }
+
+  throw new ApprovalPendingError(
+    `Awaiting approval for activity ${pending.activityType}`
+  );
+}
 
 /**
  * Inline (non-suspending) approval wait, used when the caller has no
@@ -483,30 +758,34 @@ const inflightInlineApprovalWaits = new Map<string, Promise<void>>();
  * so a still-outstanding approval remains discoverable by a future resume.
  */
 async function waitForApprovalInline(
-  client: OpenBoxClient,
+  dependencies: ActivityRuntimeDependencies,
   descriptor: ReturnType<typeof resolveActivityDescriptor>,
-  reason: string | undefined
-): Promise<void> {
+  reason: string | undefined,
+  expiresAt?: string,
+  hookKey?: string
+): Promise<ApprovalPollResponse> {
   const inflightKey = `${descriptor.runId}::${descriptor.activityId}`;
   const existingWait = inflightInlineApprovalWaits.get(inflightKey);
 
   if (existingWait) {
-    await existingWait;
-    return;
+    return existingWait;
   }
 
   const waitPromise = (async () => {
-    const adapter = new MastraFrameworkAdapter({ client });
+    const adapter = new MastraFrameworkAdapter({ client: dependencies.client });
 
     try {
-      await adapter.waitForApproval(
+      const approval = await adapter.waitForApproval(
         descriptor.workflowId,
         descriptor.runId,
         descriptor.activityId,
-        reason
+        reason,
+        { timeoutMs: dependencies.config.approvalMaxWaitMs },
+        expiresAt
       );
-      markActivityApproved(descriptor.runId, descriptor.activityId);
+      approve(descriptor.runId, descriptor.activityId, hookKey);
       clearPendingApproval(descriptor.runId);
+      return approval;
     } catch (error) {
       if (
         error instanceof ApprovalExpiredError ||
@@ -522,9 +801,21 @@ async function waitForApprovalInline(
   inflightInlineApprovalWaits.set(inflightKey, waitPromise);
 
   try {
-    await waitPromise;
+    return await waitPromise;
   } finally {
     inflightInlineApprovalWaits.delete(inflightKey);
+  }
+}
+
+/**
+ * Record an approval: a hook's covers that hook's operation once; one the
+ * activity's own ActivityStarted asked for covers the whole activity.
+ */
+function approve(runId: string, activityId: string, hookKey: string | undefined): void {
+  if (hookKey === undefined) {
+    markActivityApproved(runId, activityId);
+  } else {
+    grantHookApproval(runId, activityId, hookKey);
   }
 }
 
@@ -741,10 +1032,16 @@ function resolveActivityDescriptor(
     activeContext?.workflowId ??
     `tool:${type}`;
   const workflowType = activeContext?.workflowType ?? workflowId;
+  // The active context's activityId belongs to the enclosing activity (a step
+  // or tool this one runs inside). Core replays a stored verdict by
+  // activity_id, so a nested activity inheriting it would get that verdict
+  // and share its approval and abort state: it gets its own id instead.
   const activityId =
     runtimeContext.agent?.toolCallId ??
-    activeContext?.activityId ??
-    `${workflowId}:${type}`;
+    runtimeContext.workflow?.activityId ??
+    (activeContext?.activityId
+      ? `${activeContext.activityId}:${type}:${randomUUID()}`
+      : `${workflowId}:${type}`);
 
   return {
     activityId,
@@ -800,16 +1097,13 @@ async function evaluateActivityEvent(
   try {
     return await dependencies.client.evaluate(body);
   } catch (error) {
-    // ACTIVITY_STARTED (isGatingEvent=true) gates the operation — its verdict
-    // decides whether the tool/step runs — so it must fail CLOSED on an
-    // auth/signing/governance-API/contract error even under the default
-    // fail_open policy: the client already throws loud on these (never a
-    // network outage), so re-swallowing them to `null` (= ALLOW) here would
-    // silently bypass governance. Mirrors base SDK's `isFailClosedCondition`
-    // (runtime/hook-evaluator-types.ts). ACTIVITY_COMPLETED (isGatingEvent=
-    // false) fires after the operation already ran — telemetry only, nothing
-    // left to gate — and keeps swallowing every error exactly as before.
-    if (isGatingEvent && isFailClosedGovernanceError(error)) {
+    // A gating event (isGatingEvent=true) decides whether the operation runs.
+    // Under fail_open the client never throws for an outage (it returns null),
+    // so anything thrown here is a refusal, a contract violation or a
+    // credential failure: it blocks under every policy. ACTIVITY_COMPLETED
+    // (isGatingEvent=false) fires after the operation already ran — telemetry
+    // only — and follows onApiError; a fail-open is logged at ERROR.
+    if (isGatingEvent) {
       throw error;
     }
 
@@ -822,23 +1116,13 @@ async function evaluateActivityEvent(
       });
     }
 
+    console.error(
+      `[openbox-sdk] OpenBox governance unavailable — ${payload.event_type} allowed ` +
+        "without policy evaluation (fail_open): " +
+        (error instanceof Error ? error.message : String(error))
+    );
     return null;
   }
-}
-
-/**
- * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
- * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error is never a network outage and must fail
- * CLOSED regardless of the configured `onApiError` policy — only a genuine
- * connectivity/outage failure may fail open.
- */
-function isFailClosedGovernanceError(error: unknown): boolean {
-  return (
-    error instanceof OpenBoxAuthError ||
-    error instanceof GovernanceAPIError ||
-    error instanceof ContractError
-  );
 }
 
 function withMultiAgentSessionId<T extends Record<string, unknown> & {

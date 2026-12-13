@@ -11,17 +11,17 @@ import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
 import type { OpenBoxApiErrorPolicy, OpenBoxClient } from "../client/index.js";
 import {
+  consumeHookApproval,
   getPendingApproval,
-  isActivityApproved
+  hookApprovalKey,
+  isActivityApproved,
+  rememberHookApprovalRequest
 } from "../governance/approval-registry.js";
 import { getOpenBoxExecutionContext } from "../governance/context.js";
 import { OpenBoxSpanProcessor } from "../span/index.js";
 import { llmProviderFromUrl } from "./llm-provider-url.js";
 import {
   ApprovalPendingError,
-  ContractError,
-  GovernanceAPIError,
-  OpenBoxAuthError,
   GovernanceHaltError,
   Verdict,
   WorkflowEventType
@@ -1542,17 +1542,19 @@ async function evaluateHookGovernance(
   try {
     verdict = await hookGovernance.client.evaluate(payload);
   } catch (error) {
-    // Completed hooks are telemetry only; an enforcing hook must propagate
-    // auth/contract failures even under fail_open.
-    if (
-      input.stage === "started" &&
-      (error instanceof OpenBoxAuthError ||
-        error instanceof GovernanceAPIError ||
-        error instanceof ContractError)
-    ) {
+    // A started hook gates the operation. Under fail_open the client never
+    // throws for an outage (it returns null), so anything thrown here is a
+    // refusal, a contract violation or a credential failure: it blocks under
+    // every policy. Completed hooks are telemetry only.
+    if (input.stage === "started") {
       throw error;
     }
     if (hookGovernance.onApiError === "fail_open") {
+      console.error(
+        "[openbox-sdk] OpenBox governance unavailable — hook allowed without " +
+          "policy evaluation (fail_open): " +
+          (error instanceof Error ? error.message : String(error))
+      );
       return;
     }
 
@@ -1563,6 +1565,16 @@ async function evaluateHookGovernance(
     );
   }
 
+  // An approved hook's grant is spent by its first matching operation,
+  // whatever Core answers for it now (Core spends its own grant the same way).
+  const hookApproved =
+    input.stage === "started" &&
+    consumeHookApproval(
+      activityContext.runId,
+      activityContext.activityId,
+      hookSpanForPayload
+    );
+
   if (
     !verdict ||
     (!Verdict.shouldStop(verdict.verdict) &&
@@ -1571,9 +1583,13 @@ async function evaluateHookGovernance(
     return;
   }
 
-  // Activity already approved by a human should still emit telemetry,
-  // but nested hook verdicts must not trigger another approval/halt path.
-  if (parentActivityApproved) {
+  // A REQUIRE_APPROVAL a human already answered is not asked twice: inside an
+  // activity whose own ActivityStarted was approved (any hook), or for the one
+  // hook operation that was approved. A BLOCK or HALT from the hook still blocks.
+  if (
+    Verdict.requiresApproval(verdict.verdict) &&
+    (parentActivityApproved || hookApproved)
+  ) {
     return;
   }
 
@@ -1590,6 +1606,11 @@ async function evaluateHookGovernance(
   );
 
   if (Verdict.requiresApproval(verdict.verdict)) {
+    rememberHookApprovalRequest(
+      activityContext.runId,
+      activityContext.activityId,
+      hookApprovalKey(hookSpanForPayload)
+    );
     throw new ApprovalPendingError(reason);
   }
 

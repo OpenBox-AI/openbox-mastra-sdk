@@ -373,6 +373,7 @@ import {
   GovernanceAPIError,
   GovernanceVerdictResponse,
   GovernanceHaltError,
+  GovernanceRefusalError,
   GuardrailsCheckResult,
   GuardrailsValidationError,
   OpenBoxAuthError,

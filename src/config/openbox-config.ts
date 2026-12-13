@@ -48,6 +48,7 @@ export type OpenBoxActivityTypeFormat = "camelCase" | "original";
 
 export interface OpenBoxConfigInput extends OpenBoxIdentityOptions {
   envPrefix?: string | undefined;
+  approvalMaxWaitMs?: number | undefined;
   apiKey?: string | undefined;
   apiUrl?: string | undefined;
   evaluateMaxRetries?: number | undefined;
@@ -74,6 +75,12 @@ export interface OpenBoxConfig extends OpenBoxIdentityOptions {
   agentPrivateKey: string | undefined;
   apiKey: string;
   apiUrl: string;
+  /**
+   * Hard limit (ms) on an inline approval wait. Unset (default): wait until
+   * Core decides or the approval's own expiry. When it runs out first, the
+   * wait fails closed with `ApprovalPendingError` (still pending).
+   */
+  approvalMaxWaitMs?: number | undefined;
   evaluateMaxRetries: number;
   evaluateRetryBaseDelayMs: number;
   governanceTimeout: number;
@@ -105,6 +112,7 @@ const OPENBOX_CONFIG_SCHEMA = z.object({
     message: "Invalid API key format. Expected 'obx_live_*' or 'obx_test_*'."
   }),
   apiUrl: z.string().min(1),
+  approvalMaxWaitMs: z.number().int().positive().optional(),
   evaluateMaxRetries: z.number().int().nonnegative().default(2),
   evaluateRetryBaseDelayMs: z.number().int().nonnegative().default(150),
   governanceTimeout: z.number().nonnegative().default(30),
@@ -189,6 +197,11 @@ export function parseOpenBoxConfig(
     agentPrivateKey: baseConfig.agentPrivateKey ?? undefined,
     apiKey: baseConfig.apiKey,
     apiUrl: baseConfig.apiUrl,
+    approvalMaxWaitMs:
+      input.approvalMaxWaitMs ??
+      (env.OPENBOX_APPROVAL_MAX_WAIT_MS
+        ? parseInteger(env.OPENBOX_APPROVAL_MAX_WAIT_MS, 0)
+        : undefined),
     evaluateMaxRetries:
       input.evaluateMaxRetries ??
       parseInteger(env.OPENBOX_EVALUATE_MAX_RETRIES, 2),
