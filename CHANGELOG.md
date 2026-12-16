@@ -5,6 +5,17 @@ All notable changes to `@openbox-ai/openbox-mastra-sdk` are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A workflow run is reported once when Mastra hands back a cached run.**
+  `createRun({ runId })` returns the same run object for an existing id (Mastra's
+  server does this between `create-run` and `start`), and each call wrapped it
+  again. The run then sent `WorkflowStarted` and `WorkflowCompleted` twice; Core
+  rejected the second completion with "Session is no longer active" and the run
+  ended as failed.
+
 ## [2.0.0] - 2026-11-17
 
 ### Breaking
