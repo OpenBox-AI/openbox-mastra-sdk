@@ -19,10 +19,8 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
-  ContractError,
   GovernanceAPIError,
   GovernanceHaltError,
-  OpenBoxAuthError,
   Verdict,
   WorkflowEventType,
   WorkflowSpanBuffer
@@ -2125,92 +2123,20 @@ async function evaluateAgentEvent(
       isLast
     );
   });
-  let resolvedError: unknown = null;
-
-  for (let index = 0; index < candidates.length; index += 1) {
-    const candidate = candidates[index];
-
-    if (!candidate) {
-      continue;
-    }
-
-    try {
-      const result = await options.client.evaluate({
-        source: "workflow-telemetry",
-        timestamp: new Date().toISOString(),
-        ...candidate.payload
-      });
-
-      if (result !== null) {
-        return result;
-      }
-
-      continue;
-    } catch (error) {
-      resolvedError = error;
-      const hasNext = index < candidates.length - 1;
-
-      if (hasNext && isRecoverableGovernanceError(error)) {
-        continue;
-      }
-
-      break;
-    }
+  const candidate = candidates[0];
+  if (!candidate) throw new GovernanceAPIError("No governance payload");
+  try {
+    const result = await options.client.evaluate({
+      source: "workflow-telemetry",
+      timestamp: new Date().toISOString(),
+      ...candidate.payload
+    });
+    if (isGatingEvent && !result) throw new GovernanceAPIError("Missing decision");
+    return result;
+  } catch (error) {
+    if (isGatingEvent) throw error;
+    return null;
   }
-
-  // WORKFLOW_STARTED and the user_input/resume SIGNAL_RECEIVED calls (all
-  // isGatingEvent=true) gate the operation — their verdict decides whether
-  // the run proceeds — so they must fail CLOSED on an auth/signing/
-  // governance-API/contract error even under the default fail_open policy:
-  // the client already throws loud on these (never a network outage), so
-  // re-swallowing them to `null` (= ALLOW) here would silently bypass
-  // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
-  // hook-evaluator-types.ts). The agent_output signal and WORKFLOW_COMPLETED/
-  // WORKFLOW_FAILED calls (isGatingEvent=false) fire after the run already
-  // finished — telemetry only — and keep swallowing every error exactly as
-  // before.
-  if (isGatingEvent && isFailClosedGovernanceError(resolvedError)) {
-    throw resolvedError;
-  }
-
-  if (options.config.onApiError === "fail_closed") {
-    return {
-      action: "stop",
-      alignmentScore: undefined,
-      approvalId: undefined,
-      behavioralViolations: undefined,
-      constraints: undefined,
-      governanceEventId: undefined,
-      guardrailsResult: undefined,
-      metadata: undefined,
-      policyId: undefined,
-      reason: `Governance API error: ${
-        resolvedError instanceof Error
-          ? resolvedError.message
-          : String(resolvedError)
-      }`,
-      riskScore: 0,
-      trustTier: undefined,
-      verdict: Verdict.HALT
-    } as GovernanceVerdictResponse;
-  }
-
-  return null;
-}
-
-/**
- * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
- * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
- * governance-API, or contract error is never a network outage and must fail
- * CLOSED regardless of the configured `onApiError` policy — only a genuine
- * connectivity/outage failure may fail open.
- */
-function isFailClosedGovernanceError(error: unknown): boolean {
-  return (
-    error instanceof OpenBoxAuthError ||
-    error instanceof GovernanceAPIError ||
-    error instanceof ContractError
-  );
 }
 
 function withMultiAgentSessionId<T extends Record<string, unknown> & {
@@ -2259,43 +2185,6 @@ function getPayloadString(
   return typeof value === "string" && value.trim().length > 0
     ? value
     : undefined;
-}
-
-function isBadRequestSchemaError(error: unknown): boolean {
-  return (
-    error instanceof GovernanceAPIError &&
-    /HTTP 400/i.test(error.message)
-  );
-}
-
-function isPayloadTooLargeError(error: unknown): boolean {
-  return (
-    error instanceof GovernanceAPIError &&
-    /(HTTP 413\b|blob data size exceeds limit|payload too large|request entity too large|message too large)/i.test(
-      error.message
-    )
-  );
-}
-
-function isTransientGovernanceError(error: unknown): boolean {
-  if (!(error instanceof GovernanceAPIError)) {
-    return false;
-  }
-
-  return (
-    /HTTP\s(429|5\d\d)\b/i.test(error.message) ||
-    /(context deadline exceeded|temporarily unavailable|timeout|timed out|connection reset|econnreset|etimedout|upstream connect error)/i.test(
-      error.message
-    )
-  );
-}
-
-function isRecoverableGovernanceError(error: unknown): boolean {
-  return (
-    isBadRequestSchemaError(error) ||
-    isPayloadTooLargeError(error) ||
-    isTransientGovernanceError(error)
-  );
 }
 
 function buildCandidatePayloads(

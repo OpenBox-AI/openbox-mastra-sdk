@@ -1,16 +1,13 @@
 import { EvaluationResult } from "@openbox-ai/openbox-sdk";
 
-import {
-  GuardrailsCheckResult,
-  type GuardrailReason
-} from "./guardrails.js";
+import { GuardrailsCheckResult, type GuardrailReason } from "./guardrails.js";
 import { Verdict } from "./verdict.js";
 
 export interface GovernanceVerdictResponseInit {
   alignmentScore?: number | undefined;
   approvalId?: string | undefined;
   behavioralViolations?: string[] | undefined;
-  constraints?: Record<string, unknown>[] | undefined;
+  constraints?: (Record<string, unknown> | string)[] | undefined;
   governanceEventId?: string | undefined;
   guardrailsResult?: GuardrailsCheckResult | undefined;
   metadata?: Record<string, unknown> | undefined;
@@ -26,7 +23,7 @@ type GovernanceVerdictResponseWire = {
   alignment_score?: number;
   approval_id?: string;
   behavioral_violations?: string[];
-  constraints?: Record<string, unknown>[];
+  constraints?: (Record<string, unknown> | string)[];
   governance_event_id?: string;
   guardrails_result?: {
     input_type?: string;
@@ -44,26 +41,15 @@ type GovernanceVerdictResponseWire = {
 };
 
 /**
- * Mastra's DTO shape for a governance verdict — kept as a constructor-based
- * class (many call sites do `new GovernanceVerdictResponse({...})` or an
- * object-literal `as GovernanceVerdictResponse` cast) so the public API and
- * every internal consumer keep compiling unchanged.
- *
- * `fromObject` DELEGATES the actual wire-parsing behavior to base's
- * `EvaluationResult.fromDict` (verdict-first, action-fallback, guardrails
- * parsing) rather than re-implementing it — base wins on conflict. This is a
- * genuine behavior fix carried over from base: the old local parser did
- * `Verdict.fromString(data.verdict ?? data.action ?? "continue")`, where `??`
- * does NOT fall through on an empty string, so `{verdict:"", action:"stop"}`
- * incorrectly resolved to ALLOW; base's parser checks `verdict.trim()` before
- * preferring it over `action`. See migration-notes.md ("verdict priority +
- * application").
+ * Convert a verified base SDK decision into Mastra's response type.
+ * EvaluationResult.fromDict requires an explicit verdict and rejects
+ * contradictory actions before any fields reach the adapter.
  */
 export class GovernanceVerdictResponse {
   public readonly alignmentScore: number | undefined;
   public readonly approvalId: string | undefined;
   public readonly behavioralViolations: string[] | undefined;
-  public readonly constraints: Record<string, unknown>[] | undefined;
+  public readonly constraints: (Record<string, unknown> | string)[] | undefined;
   public readonly governanceEventId: string | undefined;
   public readonly guardrailsResult: GuardrailsCheckResult | undefined;
   public readonly metadata: Record<string, unknown> | undefined;

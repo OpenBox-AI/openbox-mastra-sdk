@@ -50,7 +50,7 @@ export function resolveBaseOpenBoxConfig(
     apiKey?: string | undefined;
     envPrefix?: string | undefined;
     timeoutSeconds?: number | undefined;
-    onApiError?: "fail_open" | "fail_closed" | undefined;
+    onApiError?: "fail_closed" | undefined;
   },
   env: NodeJS.ProcessEnv
 ): BaseOpenBoxConfig {

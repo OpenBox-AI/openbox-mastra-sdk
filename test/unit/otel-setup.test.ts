@@ -409,6 +409,7 @@ describe("setupOpenBoxOpenTelemetry", () => {
         ) {
           return {
             reason: "Hook-level approval required",
+            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -512,6 +513,7 @@ describe("setupOpenBoxOpenTelemetry", () => {
         ) {
           return {
             reason: "Hook-level approval required",
+            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -730,6 +732,7 @@ describe("setupOpenBoxOpenTelemetry", () => {
         ) {
           return {
             reason: "Function execution requires approval",
+            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }

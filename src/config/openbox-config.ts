@@ -113,7 +113,7 @@ const OPENBOX_CONFIG_SCHEMA = z.object({
   instrumentDatabases: z.boolean().default(true),
   instrumentFileIo: z.boolean().default(false),
   maxEvaluatePayloadBytes: z.number().int().positive().default(256_000),
-  onApiError: z.enum(["fail_open", "fail_closed"]).default("fail_open"),
+  onApiError: z.literal("fail_closed").default("fail_closed"),
   activityTypeFormat: z.enum(["camelCase", "original"]).default("camelCase"),
   sendActivityStartEvent: z.boolean().default(true),
   sendStartEvent: z.boolean().default(true),
@@ -168,7 +168,7 @@ export function parseOpenBoxConfig(
         ...input,
         // Pass these only when Mastra's own option or variable is set, so the
         // base SDK's OPENBOX_MASTRA_* / OPENBOX_* variables and its defaults
-        // (30 s, fail_open) still apply otherwise.
+        // (30 s, fail_closed) still apply otherwise.
         timeoutSeconds:
           input.governanceTimeout ??
           (env.OPENBOX_GOVERNANCE_TIMEOUT
@@ -177,7 +177,7 @@ export function parseOpenBoxConfig(
         onApiError:
           input.onApiError ??
           (env.OPENBOX_GOVERNANCE_POLICY
-            ? parsePolicy(env.OPENBOX_GOVERNANCE_POLICY, "fail_open")
+            ? parsePolicy(env.OPENBOX_GOVERNANCE_POLICY, "fail_closed")
             : undefined)
       },
       env
@@ -209,8 +209,7 @@ export function parseOpenBoxConfig(
     maxEvaluatePayloadBytes:
       input.maxEvaluatePayloadBytes ??
       parseInteger(env.OPENBOX_MAX_EVALUATE_PAYLOAD_BYTES, 256_000),
-    // Mastra has no destructive-only mode; anything but fail_open fails closed.
-    onApiError: baseConfig.onApiError === "fail_open" ? "fail_open" : "fail_closed",
+    onApiError: baseConfig.onApiError,
     activityTypeFormat:
       input.activityTypeFormat ??
       parseActivityTypeFormat(env.OPENBOX_ACTIVITY_TYPE_FORMAT),
@@ -403,7 +402,7 @@ function parsePolicy(
     return defaultValue;
   }
 
-  if (value === "fail_open" || value === "fail_closed") {
+  if (value === "fail_closed") {
     return value;
   }
 

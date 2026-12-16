@@ -242,7 +242,10 @@ describe("wrapWorkflow", () => {
           workflow_id: "approval-workflow"
         });
 
-        return { verdict: "allow" };
+        return {
+          action: "allow",
+          approval_expiration_time: new Date(Date.now() + 60_000).toISOString()
+        };
       },
       evaluate(body) {
         if (body.event_type === "ActivityStarted" && startedCount === 0) {
@@ -251,6 +254,7 @@ describe("wrapWorkflow", () => {
           return {
             approval_id: "approval-123",
             reason: "Needs review",
+            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -372,6 +376,7 @@ describe("wrapWorkflow", () => {
     const server = await startOpenBoxServer({
       approval() {
         return {
+          action: "allow",
           approval_expiration_time: "2000-01-01T00:00:00Z",
           verdict: "allow"
         };
@@ -381,6 +386,7 @@ describe("wrapWorkflow", () => {
           return {
             approval_id: "approval-expired",
             reason: "Needs review",
+            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -469,7 +475,7 @@ describe("wrapWorkflow", () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it("blocks workflow run.start on a persistent auth rejection instead of silently proceeding under the default fail_open policy", async () => {
+  it("blocks workflow startup on persistent authentication failure", async () => {
     const server = await startOpenBoxServer({
       evaluate() {
         // Every evaluation persistently 401s — the client always throws
@@ -482,7 +488,7 @@ describe("wrapWorkflow", () => {
       apiUrl: server.url,
     });
 
-    expect(config.onApiError).toBe("fail_open");
+    expect(config.onApiError).toBe("fail_closed");
 
     const client = new OpenBoxClient({
       apiKey: config.apiKey,
@@ -550,6 +556,7 @@ describe("wrapWorkflow", () => {
           return {
             approval_id: "approval-resume-auth-fail",
             reason: "Needs review",
+            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
