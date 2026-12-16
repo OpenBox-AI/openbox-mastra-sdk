@@ -697,10 +697,7 @@ describe("wrapAgent", () => {
           workflow_id: "agent:agent-approval"
         });
 
-        return {
-          action: "allow",
-          approval_expiration_time: new Date(Date.now() + 60_000).toISOString()
-        };
+        return { verdict: "allow" };
       },
       evaluate(body) {
         if (body.event_type === "ActivityStarted" && startedCount === 0) {
@@ -709,7 +706,6 @@ describe("wrapAgent", () => {
           return {
             approval_id: "approval-123",
             reason: "Needs review",
-            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -1859,15 +1855,24 @@ describe("wrapAgent", () => {
     expect(parsedResponse.usage?.total_tokens).toBe(18);
   });
 
-  it("does not resubmit a changed completion payload after HTTP 400", async () => {
+  it("falls back to compact workflow completion payload when telemetry schema is rejected", async () => {
+    let workflowCompletedAttempts = 0;
     const server = await startOpenBoxServer({
       evaluate(body) {
         if (body.event_type === "WorkflowCompleted") {
-          return {
-            body: { code: 400, message: "invalid request body" },
-            statusCode: 400
-          };
+          workflowCompletedAttempts += 1;
+
+          if (workflowCompletedAttempts === 1) {
+            return {
+              body: {
+                code: 400,
+                message: "invalid request body"
+              },
+              statusCode: 400
+            };
+          }
         }
+
         return { verdict: "allow" };
       }
     });
@@ -1920,8 +1925,9 @@ describe("wrapAgent", () => {
       .map(request => request.body)
       .filter(body => body.event_type === "WorkflowCompleted");
 
-    expect(completedRequests).toHaveLength(1);
-    expect(completedRequests[0]).toMatchObject({
+    expect(completedRequests.length).toBe(2);
+    expect(workflowCompletedAttempts).toBe(2);
+    expect(completedRequests[1]).toMatchObject({
       event_type: "WorkflowCompleted",
       input_tokens: 1,
       model_id: "gpt-4o-mini",
@@ -1930,17 +1936,33 @@ describe("wrapAgent", () => {
       workflow_id: "agent:telemetry-fallback-agent",
       workflow_type: "telemetry-fallback-agent"
     });
+    const fallbackSpans = completedRequests[1]?.spans as
+      | Array<Record<string, unknown>>
+      | undefined;
+    expect(Array.isArray(fallbackSpans)).toBe(true);
+    expect(fallbackSpans?.length).toBe(1);
+    expect(fallbackSpans?.[0]?.name).toBe("openbox.synthetic.model_usage");
   });
 
-  it("does not resubmit a changed completion payload after HTTP 413", async () => {
+  it("falls back to a size-safe workflow completion payload when event blob is too large", async () => {
+    let workflowCompletedAttempts = 0;
     const server = await startOpenBoxServer({
       evaluate(body) {
         if (body.event_type === "WorkflowCompleted") {
-          return {
-            body: { code: 413, message: "payload too large" },
-            statusCode: 413
-          };
+          workflowCompletedAttempts += 1;
+
+          if (workflowCompletedAttempts === 1) {
+            return {
+              body: {
+                code: 500,
+                message:
+                  "failed to evaluate event: failed to start workflow: Blob data size exceeds limit."
+              },
+              statusCode: 500
+            };
+          }
         }
+
         return { verdict: "allow" };
       }
     });
@@ -1994,8 +2016,9 @@ describe("wrapAgent", () => {
       .map(request => request.body)
       .filter(body => body.event_type === "WorkflowCompleted");
 
-    expect(completedRequests).toHaveLength(1);
-    expect(completedRequests[0]).toMatchObject({
+    expect(workflowCompletedAttempts).toBe(2);
+    expect(completedRequests.length).toBe(2);
+    expect(completedRequests[1]).toMatchObject({
       event_type: "WorkflowCompleted",
       input_tokens: 100,
       model_id: "gpt-4o-mini",
@@ -2004,17 +2027,45 @@ describe("wrapAgent", () => {
       workflow_id: "agent:telemetry-size-fallback-agent",
       workflow_type: "telemetry-size-fallback-agent"
     });
+
+    const secondSpans = completedRequests[1]?.spans as
+      | Array<Record<string, unknown>>
+      | undefined;
+    expect(Array.isArray(secondSpans)).toBe(true);
+    expect(secondSpans?.length).toBe(1);
+    expect(secondSpans?.[0]?.name).toBe("openbox.synthetic.model_usage");
   });
 
-  it("does not resubmit a changed completion payload after HTTP 500", async () => {
+  it("falls back to an ultra-minimal workflow completion payload after compact fallback timeout", async () => {
+    let workflowCompletedAttempts = 0;
     const server = await startOpenBoxServer({
       evaluate(body) {
         if (body.event_type === "WorkflowCompleted") {
-          return {
-            body: { code: 500, message: "context deadline exceeded" },
-            statusCode: 500
-          };
+          workflowCompletedAttempts += 1;
+
+          if (workflowCompletedAttempts === 1) {
+            return {
+              body: {
+                code: 500,
+                message:
+                  "failed to evaluate event: failed to start workflow: Blob data size exceeds limit."
+              },
+              statusCode: 500
+            };
+          }
+
+          if (workflowCompletedAttempts === 2) {
+            return {
+              body: {
+                code: 500,
+                message:
+                  "failed to evaluate event: failed to start workflow: context deadline exceeded"
+              },
+              statusCode: 500
+            };
+          }
         }
+
         return { verdict: "allow" };
       }
     });
@@ -2072,8 +2123,9 @@ describe("wrapAgent", () => {
       .map(request => request.body)
       .filter(body => body.event_type === "WorkflowCompleted");
 
-    expect(completedRequests).toHaveLength(1);
-    expect(completedRequests[0]).toMatchObject({
+    expect(workflowCompletedAttempts).toBe(3);
+    expect(completedRequests.length).toBe(3);
+    expect(completedRequests[2]).toMatchObject({
       event_type: "WorkflowCompleted",
       input_tokens: 200,
       output_tokens: 40,
@@ -2081,6 +2133,8 @@ describe("wrapAgent", () => {
       workflow_id: "agent:telemetry-ultra-minimal-fallback-agent",
       workflow_type: "telemetry-ultra-minimal-fallback-agent"
     });
+    expect(completedRequests[2]).not.toHaveProperty("spans");
+    expect(completedRequests[2]).not.toHaveProperty("workflow_output");
   });
 
   it("skips oversized completion payload tiers using byte budget preflight", async () => {
@@ -2639,7 +2693,7 @@ describe("wrapAgent", () => {
     ).toContain("WorkflowCompleted");
   });
 
-  it("blocks agent generation on persistent authentication failure", async () => {
+  it("blocks agent generate on a persistent auth rejection instead of silently proceeding under the default fail_open policy", async () => {
     const server = await startOpenBoxServer({
       evaluate() {
         return { body: { error: "invalid_api_key" }, statusCode: 401 };
@@ -2650,7 +2704,7 @@ describe("wrapAgent", () => {
       apiUrl: server.url,
     });
 
-    expect(config.onApiError).toBe("fail_closed");
+    expect(config.onApiError).toBe("fail_open");
 
     const client = new OpenBoxClient({
       apiKey: config.apiKey,

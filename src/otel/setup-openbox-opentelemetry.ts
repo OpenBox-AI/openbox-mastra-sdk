@@ -233,7 +233,7 @@ export function setupOpenBoxOpenTelemetry({
     ? {
         client: governanceClient,
         onApiError:
-          onHookApiError ?? governanceClient.onApiError ?? "fail_closed",
+          onHookApiError ?? governanceClient.onApiError ?? "fail_open",
         spanProcessor
       }
     : undefined;
@@ -1542,7 +1542,7 @@ async function evaluateHookGovernance(
     verdict = await hookGovernance.client.evaluate(payload);
   } catch (error) {
     // Completed hooks are telemetry only; an enforcing hook must propagate
-    // authentication and contract failures.
+    // auth/contract failures even under fail_open.
     if (
       input.stage === "started" &&
       (error instanceof OpenBoxAuthError ||
@@ -1550,6 +1550,9 @@ async function evaluateHookGovernance(
         error instanceof ContractError)
     ) {
       throw error;
+    }
+    if (hookGovernance.onApiError === "fail_open") {
+      return;
     }
 
     throw new GovernanceHaltError(

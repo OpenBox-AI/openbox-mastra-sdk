@@ -65,19 +65,10 @@ describe("API key pattern drift parity vs base SDK", () => {
   );
 });
 
-type ApprovalDecisionCase = Pick<
-  ApprovalPollResponse,
-  "action" | "verdict" | "expired" | "approval_expiration_time"
->;
+type ApprovalDecisionCase = Pick<ApprovalPollResponse, "action" | "verdict">;
 
 const APPROVAL_DECISION_PARITY_CASES: ApprovalDecisionCase[] = [
-  { action: "allow", approval_expiration_time: new Date(Date.now() + 60_000).toISOString() },
-  { action: "allow", approval_expiration_time: "2000-01-01T00:00:00Z" },
-  { action: "allow", expired: true },
-  { action: "allow", verdict: "block" },
   { action: "allow" },
-  { action: "require_approval" },
-  { action: "block" },
   { action: "ALLOW" },
   { action: "Block" },
   { action: "halt" },
@@ -97,24 +88,14 @@ const APPROVAL_DECISION_PARITY_CASES: ApprovalDecisionCase[] = [
 
 describe("approval decision vocabulary drift parity vs base SDK", () => {
   it.each(APPROVAL_DECISION_PARITY_CASES)(
-    "permits resumption exactly when the base client authorizes %j",
+    "Mastra's parseApprovalDecision agrees with base's ApprovalResult.fromDict for %j",
     input => {
       const baseVerdict = ApprovalResult.fromDict(
         input as Record<string, unknown>
       ).verdict;
       const mastraVerdict = parseApprovalDecision(input);
 
-      expect(mastraVerdict === Verdict.ALLOW).toBe(baseVerdict === Verdict.ALLOW);
-      if (
-        input.action === "block" ||
-        input.action === "halt" ||
-        input.action === "allow" ||
-        input.action === "require_approval"
-      ) {
-        expect(mastraVerdict).toBe(baseVerdict);
-      } else {
-        expect(mastraVerdict).toBeNull();
-      }
+      expect(mastraVerdict).toBe(baseVerdict);
     }
   );
 

@@ -26,23 +26,31 @@ describe("Verdict", () => {
     expect(Verdict.HALT).toBe("halt");
   });
 
-  it.each(["continue", "STOP", "require-approval", "request_approval", "ALLOW"])(
-    "rejects noncanonical verdict %s",
-    value => expect(() => Verdict.fromString(value)).toThrow(TypeError)
-  );
-
-  it("parses the canonical wire vocabulary", () => {
-    expect(Verdict.fromString("allow")).toBe(Verdict.ALLOW);
-    expect(Verdict.fromString("constrain")).toBe(Verdict.CONSTRAIN);
-    expect(Verdict.fromString("require_approval")).toBe(Verdict.REQUIRE_APPROVAL);
-    expect(Verdict.fromString("block")).toBe(Verdict.BLOCK);
-    expect(Verdict.fromString("halt")).toBe(Verdict.HALT);
+  it("parses legacy strings with compatibility mappings", () => {
+    expect(Verdict.fromString("continue")).toBe(Verdict.ALLOW);
+    expect(Verdict.fromString("STOP")).toBe(Verdict.HALT);
+    expect(Verdict.fromString("require-approval")).toBe(
+      Verdict.REQUIRE_APPROVAL
+    );
+    expect(Verdict.fromString("request_approval")).toBe(
+      Verdict.REQUIRE_APPROVAL
+    );
   });
 
-  it("rejects invalid and missing values", () => {
-    expect(() => Verdict.fromString()).toThrow(TypeError);
-    expect(() => Verdict.fromString(null)).toThrow(TypeError);
-    expect(() => Verdict.fromString("random_string")).toThrow(TypeError);
+  it("parses canonical verdict strings case-insensitively", () => {
+    expect(Verdict.fromString("ALLOW")).toBe(Verdict.ALLOW);
+    expect(Verdict.fromString("constrain")).toBe(Verdict.CONSTRAIN);
+    expect(Verdict.fromString("REQUIRE_APPROVAL")).toBe(
+      Verdict.REQUIRE_APPROVAL
+    );
+    expect(Verdict.fromString("block")).toBe(Verdict.BLOCK);
+    expect(Verdict.fromString("HALT")).toBe(Verdict.HALT);
+  });
+
+  it("defaults invalid and missing values to allow", () => {
+    expect(Verdict.fromString()).toBe(Verdict.ALLOW);
+    expect(Verdict.fromString(null)).toBe(Verdict.ALLOW);
+    expect(Verdict.fromString("random_string")).toBe(Verdict.ALLOW);
   });
 
   it("keeps verdict priority ordering", () => {
@@ -159,18 +167,20 @@ describe("GovernanceVerdictResponse", () => {
     ).toBe("constrain");
   });
 
-  it("rejects action-only and contradictory decisions", () => {
-    expect(() =>
-      GovernanceVerdictResponse.fromObject({ action: "require-approval" })
-    ).toThrow(/verdict/);
-    expect(() =>
-      GovernanceVerdictResponse.fromObject({ action: "allow", verdict: "block" })
-    ).toThrow(/Contradictory action/);
+  it("parses legacy action responses", () => {
+    const response = GovernanceVerdictResponse.fromObject({
+      action: "require-approval",
+      reason: "Needs review"
+    });
+
+    expect(response.verdict).toBe(Verdict.REQUIRE_APPROVAL);
+    expect(response.reason).toBe("Needs review");
+    expect(response.riskScore).toBe(0);
   });
 
-  it("parses canonical verdicts with a matching action", () => {
+  it("parses canonical verdict responses and prefers verdict over action", () => {
     const response = GovernanceVerdictResponse.fromObject({
-      action: "block",
+      action: "continue",
       approval_id: "approval-123",
       behavioral_violations: ["violation-1"],
       constraints: [{ type: "rate_limit", value: 50 }],
@@ -194,7 +204,7 @@ describe("GovernanceVerdictResponse", () => {
         redacted_input: { email: "[REDACTED]" },
         validation_passed: false
       },
-      verdict: "block"
+      verdict: "allow"
     });
 
     expect(response.guardrailsResult).toBeInstanceOf(GuardrailsCheckResult);
@@ -207,10 +217,11 @@ describe("GovernanceVerdictResponse", () => {
     expect(response.guardrailsResult?.reasons).toEqual([]);
   });
 
-  it("rejects empty payloads and approvals without a live window", () => {
-    expect(() => GovernanceVerdictResponse.fromObject({})).toThrow(/verdict/);
-    expect(() =>
-      GovernanceVerdictResponse.fromObject({ verdict: "require_approval" })
-    ).toThrow(/approval window/);
+  it("defaults empty payloads to an allow verdict", () => {
+    const response = GovernanceVerdictResponse.fromObject({});
+
+    expect(response.verdict).toBe(Verdict.ALLOW);
+    expect(response.riskScore).toBe(0);
+    expect(response.guardrailsResult).toBeUndefined();
   });
 });

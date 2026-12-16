@@ -14,10 +14,12 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
+  ContractError,
   GovernanceAPIError,
-  type GovernanceVerdictResponse,
+  GovernanceVerdictResponse,
   GovernanceHaltError,
   GuardrailsValidationError,
+  OpenBoxAuthError,
   Verdict,
   WorkflowEventType,
   WorkflowSpanBuffer
@@ -796,14 +798,47 @@ async function evaluateActivityEvent(
   };
 
   try {
-    const decision = await dependencies.client.evaluate(body);
-    if (isGatingEvent && !decision) throw new GovernanceAPIError("Missing decision");
-    return decision;
+    return await dependencies.client.evaluate(body);
   } catch (error) {
-    if (isGatingEvent) throw error;
+    // ACTIVITY_STARTED (isGatingEvent=true) gates the operation — its verdict
+    // decides whether the tool/step runs — so it must fail CLOSED on an
+    // auth/signing/governance-API/contract error even under the default
+    // fail_open policy: the client already throws loud on these (never a
+    // network outage), so re-swallowing them to `null` (= ALLOW) here would
+    // silently bypass governance. Mirrors base SDK's `isFailClosedCondition`
+    // (runtime/hook-evaluator-types.ts). ACTIVITY_COMPLETED (isGatingEvent=
+    // false) fires after the operation already ran — telemetry only, nothing
+    // left to gate — and keeps swallowing every error exactly as before.
+    if (isGatingEvent && isFailClosedGovernanceError(error)) {
+      throw error;
+    }
+
+    if (dependencies.config.onApiError === "fail_closed") {
+      return new GovernanceVerdictResponse({
+        reason: `Governance API error: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        verdict: Verdict.HALT
+      });
+    }
+
     return null;
   }
+}
 
+/**
+ * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
+ * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
+ * governance-API, or contract error is never a network outage and must fail
+ * CLOSED regardless of the configured `onApiError` policy — only a genuine
+ * connectivity/outage failure may fail open.
+ */
+function isFailClosedGovernanceError(error: unknown): boolean {
+  return (
+    error instanceof OpenBoxAuthError ||
+    error instanceof GovernanceAPIError ||
+    error instanceof ContractError
+  );
 }
 
 function withMultiAgentSessionId<T extends Record<string, unknown> & {

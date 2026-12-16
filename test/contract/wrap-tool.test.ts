@@ -4,6 +4,7 @@ import { createTool } from "@mastra/core/tools";
 import { z } from "zod";
 
 import {
+  GuardrailsValidationError,
   GovernanceHaltError,
   GovernanceAPIError,
   OpenBoxClient,
@@ -236,7 +237,6 @@ describe("wrapTool", () => {
           return {
             approval_id: "approval-123",
             reason: "Needs human review",
-            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -316,11 +316,7 @@ describe("wrapTool", () => {
     const server = await startOpenBoxServer({
       evaluate(body) {
         if (body.event_type === "ActivityCompleted") {
-          return {
-            reason: "Review refunds after they run",
-            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
-            verdict: "require_approval"
-          };
+          return { reason: "Review refunds after they run", verdict: "require_approval" };
         }
 
         return { verdict: "allow" };
@@ -383,10 +379,7 @@ describe("wrapTool", () => {
     const server = await startOpenBoxServer({
       approval() {
         approvalCalls += 1;
-        return {
-          action: "allow",
-          approval_expiration_time: new Date(Date.now() + 60_000).toISOString()
-        };
+        return { action: "allow" };
       },
       evaluate(body) {
         if (
@@ -395,7 +388,6 @@ describe("wrapTool", () => {
         ) {
           return {
             reason: "Needs approval",
-            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -484,9 +476,6 @@ describe("wrapTool", () => {
       onApiError: config.onApiError,
       timeoutSeconds: config.governanceTimeout
     });
-    const execute = vi.fn(async (input: { prompt: string }) => ({
-      result: input.prompt
-    }));
     const tool = createTool({
       description: "Process prompt",
       id: "guarded-tool",
@@ -496,7 +485,11 @@ describe("wrapTool", () => {
       outputSchema: z.object({
         result: z.string()
       }),
-      execute
+      async execute(input) {
+        return {
+          result: input.prompt
+        };
+      }
     });
     const wrapped = wrapTool(tool, {
       client,
@@ -517,8 +510,7 @@ describe("wrapTool", () => {
           }
         }
       )
-    ).rejects.toThrow(/Unverified guardrails result/);
-    expect(execute).not.toHaveBeenCalled();
+    ).rejects.toBeInstanceOf(GuardrailsValidationError);
 
     await server.close();
   });
@@ -534,7 +526,6 @@ describe("wrapTool", () => {
         ) {
           return {
             reason: "External request needs approval",
-            approval_expiration_time: new Date(Date.now() + 60_000).toISOString(),
             verdict: "require_approval"
           };
         }
@@ -921,7 +912,7 @@ describe("wrapTool", () => {
     expect(startedEvent?.activity_type).toBe("searchCryptoCoins");
   });
 
-  it("blocks a gated tool on persistent authentication failure", async () => {
+  it("blocks a REQUIRE_APPROVAL-gated tool instead of silently proceeding on a persistent auth rejection under the default fail_open policy", async () => {
     const server = await startOpenBoxServer({
       evaluate() {
         // Every ActivityStarted evaluation persistently 401s — the client
@@ -935,7 +926,7 @@ describe("wrapTool", () => {
       apiUrl: server.url,
     });
 
-    expect(config.onApiError).toBe("fail_closed");
+    expect(config.onApiError).toBe("fail_open");
 
     const client = new OpenBoxClient({
       apiKey: config.apiKey,

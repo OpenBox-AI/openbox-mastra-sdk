@@ -345,31 +345,12 @@ describe("shared workload client", () => {
     client.close();
   });
 
-  it("rejects a refusal without retry instructions immediately", async () => {
+  it("keeps bounded outage retries and null fallback under fail_open", async () => {
     const core = new WorkloadCoreFake();
     core.evaluate = () => json(503, {});
     const client = makeClient(core);
-    await expect(client.evaluate(event)).rejects.toThrow(/HTTP 503/);
-    expect(core.evaluateCalls).toHaveLength(1);
-    client.close();
-  });
-
-  it("retries an explicit capacity refusal with the same key and payload", async () => {
-    const core = new WorkloadCoreFake();
-    core.evaluate = () => {
-      const response = json(503, { retryable: true });
-      response.headers.set("Retry-After", "0");
-      return response;
-    };
-    const client = makeClient(core);
-    await expect(client.evaluate(event)).rejects.toThrow(/HTTP 503/);
+    await expect(client.evaluate(event)).resolves.toBeNull();
     expect(core.evaluateCalls).toHaveLength(3);
-    const key = core.evaluateCalls[0]?.headers["idempotency-key"];
-    expect(key).toBeTruthy();
-    for (const request of core.evaluateCalls) {
-      expect(request.headers["idempotency-key"]).toBe(key);
-      expect(request.rawBody).toBe(core.evaluateCalls[0]?.rawBody);
-    }
     expect(core.tokenCalls).toHaveLength(1);
     client.close();
   });

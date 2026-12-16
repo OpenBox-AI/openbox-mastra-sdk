@@ -72,7 +72,7 @@ describe("parseOpenBoxConfig", () => {
     expect(config.evaluateMaxRetries).toBe(2);
     expect(config.evaluateRetryBaseDelayMs).toBe(150);
     expect(config.governanceTimeout).toBe(30);
-    expect(config.onApiError).toBe("fail_closed");
+    expect(config.onApiError).toBe("fail_open");
     expect(config.sendStartEvent).toBe(true);
     expect(config.sendActivityStartEvent).toBe(true);
     expect(config.skipWorkflowTypes).toEqual(new Set());
@@ -123,18 +123,18 @@ describe("parseOpenBoxConfig", () => {
     expect(config.governanceTimeout).toBe(12);
   });
 
-  it("rejects fail-open overrides even with a fail-closed base policy", () => {
-    expect(() =>
-      parseOpenBoxConfig(
-        {},
-        {
-          OPENBOX_API_KEY: "obx_test_env_key",
-          OPENBOX_API_URL: "https://api.openbox.ai",
-          OPENBOX_GOVERNANCE_POLICY: "fail_open",
-          OPENBOX_ON_API_ERROR: "fail_closed"
-        }
-      )
-    ).toThrow(/Invalid OpenBox governance policy/);
+  it("lets Mastra's own policy variable win over the base SDK's", () => {
+    const config = parseOpenBoxConfig(
+      {},
+      {
+        OPENBOX_API_KEY: "obx_test_env_key",
+        OPENBOX_API_URL: "https://api.openbox.ai",
+        OPENBOX_GOVERNANCE_POLICY: "fail_open",
+        OPENBOX_ON_API_ERROR: "fail_closed"
+      }
+    );
+
+    expect(config.onApiError).toBe("fail_open");
   });
 
   it("parses the activity type format", () => {

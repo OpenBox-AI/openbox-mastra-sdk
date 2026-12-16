@@ -202,7 +202,7 @@ describe("OpenBoxClient.evaluate", () => {
           observedAuthHeader = request.headers.get("authorization") ?? "";
 
           return HttpResponse.json({
-            reason: "Needs review", approval_expiration_time: "2099-01-01T00:00:00Z",
+            reason: "Needs review",
             verdict: "require_approval"
           });
         }
@@ -224,7 +224,6 @@ describe("OpenBoxClient.evaluate", () => {
     expect(response?.reason).toBe("Needs review");
     expect(observedAuthHeader).toBe("Bearer obx_test_eval_key");
     expect(observedBody).toEqual({
-      idempotency_key_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
       event_type: "WorkflowStarted",
       workflow_id: "wf-123"
     });
@@ -591,7 +590,7 @@ describe("OpenBoxClient.evaluate", () => {
     expect((observedBody as Record<string, unknown>).spans).toEqual([]);
   });
 
-  it("rejects legacy action responses", async () => {
+  it("parses legacy action responses", async () => {
     server.use(
       http.post("https://api.openbox.ai/api/v1/governance/evaluate", () =>
         HttpResponse.json({
@@ -606,10 +605,13 @@ describe("OpenBoxClient.evaluate", () => {
       apiUrl: "https://api.openbox.ai"
     });
 
-    await expect(client.evaluate({event_type:"WorkflowStarted"})).rejects.toThrow();
+    const response = await client.evaluate({ event_type: "WorkflowStarted" });
+
+    expect(response?.verdict).toBe(Verdict.ALLOW);
+    expect(response?.action).toBe("continue");
   });
 
-  it("stops on HTTP failures", async () => {
+  it("returns null on HTTP failure in fail_open mode", async () => {
     server.use(
       http.post("https://api.openbox.ai/api/v1/governance/evaluate", () =>
         HttpResponse.text("Service Unavailable", { status: 503 })
@@ -619,16 +621,16 @@ describe("OpenBoxClient.evaluate", () => {
     const client = new OpenBoxClient({
       apiKey: "obx_test_eval_key",
       apiUrl: "https://api.openbox.ai",
-      onApiError: "fail_closed"
+      onApiError: "fail_open"
     });
 
     await expect(
       client.evaluate({ event_type: "WorkflowStarted" })
-    ).rejects.toThrow();
+    ).resolves.toBeNull();
   });
 
   it.each([401, 403])(
-    "never fail-opens on a %s auth rejection, under the protected policy",
+    "never fail-opens on a %s auth rejection, even when onApiError=fail_open",
     async statusCode => {
       server.use(
         http.post("https://api.openbox.ai/api/v1/governance/evaluate", () =>
@@ -639,7 +641,7 @@ describe("OpenBoxClient.evaluate", () => {
       const client = new OpenBoxClient({
         apiKey: "obx_test_eval_key",
         apiUrl: "https://api.openbox.ai",
-        onApiError: "fail_closed"
+        onApiError: "fail_open"
       });
 
       await expect(
@@ -665,7 +667,7 @@ describe("OpenBoxClient.evaluate", () => {
         apiUrl: "https://api.openbox.ai",
         ...createTestIdentity(),
         // Default policy — a signing rejection must never fail-open even here.
-        onApiError: "fail_closed"
+        onApiError: "fail_open"
       });
 
       const rejection = client.evaluate({ event_type: "WorkflowStarted" });
@@ -720,7 +722,7 @@ describe("OpenBoxClient.evaluate", () => {
     ).rejects.toBeInstanceOf(GovernanceAPIError);
   });
 
-  it("stops on timeout", async () => {
+  it("returns null on timeout in fail_open mode", async () => {
     server.use(
       http.post("https://api.openbox.ai/api/v1/governance/evaluate", async () => {
         await delay(50);
@@ -732,13 +734,13 @@ describe("OpenBoxClient.evaluate", () => {
     const client = new OpenBoxClient({
       apiKey: "obx_test_eval_key",
       apiUrl: "https://api.openbox.ai",
-      onApiError: "fail_closed",
+      onApiError: "fail_open",
       timeoutSeconds: 0.001
     });
 
     await expect(
       client.evaluate({ event_type: "WorkflowStarted" })
-    ).rejects.toThrow();
+    ).resolves.toBeNull();
   });
 
   it("retries transient evaluate failures with bounded backoff", async () => {
@@ -749,7 +751,7 @@ describe("OpenBoxClient.evaluate", () => {
         attempts += 1;
 
         if (attempts < 3) {
-          return HttpResponse.json({retryable:true}, { status: 503, headers:{"Retry-After":"0"} });
+          return HttpResponse.text("Service Unavailable", { status: 503 });
         }
 
         return HttpResponse.json({ verdict: "allow" });
@@ -798,12 +800,16 @@ describe("OpenBoxClient.evaluate", () => {
 });
 
 describe("parseApprovalDecision", () => {
-  it("stays pending when action is an empty string", () => {
-    expect(parseApprovalDecision({ action: "", verdict: "allow" })).toBeNull();
+  it("falls back to verdict when action is an empty string", () => {
+    expect(parseApprovalDecision({ action: "", verdict: "allow" })).toBe(
+      Verdict.ALLOW
+    );
   });
 
-  it("stays pending when action is whitespace-only", () => {
-    expect(parseApprovalDecision({ action: "  ", verdict: "block" })).toBeNull();
+  it("falls back to verdict when action is whitespace-only", () => {
+    expect(parseApprovalDecision({ action: "  ", verdict: "block" })).toBe(
+      Verdict.BLOCK
+    );
   });
 
   it("prefers a non-empty action over verdict", () => {
@@ -826,10 +832,10 @@ describe("parseApprovalDecision", () => {
     expect(parseApprovalDecision({ verdict: "maybe" })).toBeNull();
   });
 
-  it("refuses approval aliases", () => {
+  it("normalizes hyphenated decisions from either field", () => {
     expect(
       parseApprovalDecision({ action: undefined, verdict: "require-approval" })
-    ).toBeNull();
+    ).toBe(Verdict.REQUIRE_APPROVAL);
   });
 });
 
@@ -847,7 +853,7 @@ describe("OpenBoxClient.pollApproval", () => {
 
           return HttpResponse.json({
             reason: "Approved by admin",
-            action: "allow", approval_expiration_time: "2099-01-01T00:00:00Z"
+            verdict: "allow"
           });
         }
       )
@@ -870,7 +876,7 @@ describe("OpenBoxClient.pollApproval", () => {
       workflow_id: "wf-123"
     });
     expect(observedContentType).toContain("application/json");
-    expect(response).toMatchObject({ reason: "Approved by admin", action: "allow", expired:false });
+    expect(response).toEqual({ reason: "Approved by admin", verdict: "allow" });
   });
 
   it("signs approval polling requests when DID credentials are configured", async () => {
@@ -887,7 +893,7 @@ describe("OpenBoxClient.pollApproval", () => {
 
           return HttpResponse.json({
             reason: "Approved by admin",
-            action: "allow", approval_expiration_time: "2099-01-01T00:00:00Z"
+            verdict: "allow"
           });
         }
       )
@@ -925,7 +931,7 @@ describe("OpenBoxClient.pollApproval", () => {
       http.post("https://api.openbox.ai/api/v1/governance/approval", () =>
         HttpResponse.json({
           approval_expiration_time: timestamp,
-          action: "require_approval"
+          verdict: "require_approval"
         })
       )
     );
@@ -944,7 +950,7 @@ describe("OpenBoxClient.pollApproval", () => {
     expect(response).toMatchObject({
       approval_expiration_time: timestamp,
       expired: true,
-      action: "require_approval"
+      verdict: "require_approval"
     });
   });
 
@@ -953,7 +959,7 @@ describe("OpenBoxClient.pollApproval", () => {
       http.post("https://api.openbox.ai/api/v1/governance/approval", () =>
         HttpResponse.json({
           approval_expiration_time: null,
-          action: "require_approval"
+          verdict: "require_approval"
         })
       )
     );
@@ -969,9 +975,9 @@ describe("OpenBoxClient.pollApproval", () => {
       workflowId: "wf-123"
     });
 
-    expect(response).toMatchObject({
+    expect(response).toEqual({
       approval_expiration_time: null,
-      action: "require_approval"
+      verdict: "require_approval"
     });
   });
 

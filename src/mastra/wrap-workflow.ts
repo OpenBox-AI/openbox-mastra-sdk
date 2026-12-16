@@ -22,8 +22,10 @@ import {
   ApprovalExpiredError,
   ApprovalPendingError,
   ApprovalRejectedError,
+  ContractError,
   GovernanceAPIError,
   GovernanceHaltError,
+  OpenBoxAuthError,
   Verdict,
   WorkflowEventType
 } from "../types/index.js";
@@ -519,19 +521,64 @@ async function evaluateWorkflowEvent(
   );
 
   try {
-    const decision = await context.options.client.evaluate({
+    return await context.options.client.evaluate({
       source: "workflow-telemetry",
       timestamp: new Date().toISOString(),
       ...(metadata ? { metadata } : {}),
       ...payload
     });
-    if (isGatingEvent && !decision) throw new GovernanceAPIError("Missing decision");
-    return decision;
   } catch (error) {
-    if (isGatingEvent) throw error;
+    // WORKFLOW_STARTED and the resume SIGNAL_RECEIVED call (both
+    // isGatingEvent=true) gate the operation — their verdict decides whether
+    // the run proceeds — so they must fail CLOSED on an auth/signing/
+    // governance-API/contract error even under the default fail_open policy:
+    // the client already throws loud on these (never a network outage), so
+    // re-swallowing them to `null` (= ALLOW) here would silently bypass
+    // governance. Mirrors base SDK's `isFailClosedCondition` (runtime/
+    // hook-evaluator-types.ts). WORKFLOW_COMPLETED/WORKFLOW_FAILED
+    // (isGatingEvent=false) fire after the run already finished — telemetry
+    // only — and keep swallowing every error exactly as before.
+    if (isGatingEvent && isFailClosedGovernanceError(error)) {
+      throw error;
+    }
+
+    if (context.options.config.onApiError === "fail_closed") {
+      return {
+        action: "stop",
+        alignmentScore: undefined,
+        approvalId: undefined,
+        behavioralViolations: undefined,
+        constraints: undefined,
+        governanceEventId: undefined,
+        guardrailsResult: undefined,
+        metadata: undefined,
+        policyId: undefined,
+        reason: `Governance API error: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        riskScore: 0,
+        trustTier: undefined,
+        verdict: Verdict.HALT
+      } as GovernanceVerdictResponse;
+    }
+
     return null;
   }
+}
 
+/**
+ * Mirrors base SDK's `isFailClosedCondition` (runtime/hook-evaluator-types.ts):
+ * an auth/signing (`OpenBoxAuthError` covers `OpenBoxSigningError`),
+ * governance-API, or contract error is never a network outage and must fail
+ * CLOSED regardless of the configured `onApiError` policy — only a genuine
+ * connectivity/outage failure may fail open.
+ */
+function isFailClosedGovernanceError(error: unknown): boolean {
+  return (
+    error instanceof OpenBoxAuthError ||
+    error instanceof GovernanceAPIError ||
+    error instanceof ContractError
+  );
 }
 
 function serializeError(error: unknown): Record<string, unknown> {

@@ -5,6 +5,7 @@ import type { OpenBoxConfig as BaseOpenBoxConfig } from "@openbox-ai/openbox-sdk
 import {
   GovernanceAPIError,
   GovernanceVerdictResponse,
+  OpenBoxAuthError,
   Verdict
 } from "../types/index.js";
 import {
@@ -21,7 +22,7 @@ export type {
   WorkloadTransitionProofResult
 } from "@openbox-ai/openbox-sdk/client";
 
-export type OpenBoxApiErrorPolicy = "fail_closed";
+export type OpenBoxApiErrorPolicy = "fail_open" | "fail_closed";
 
 export interface OpenBoxClientOptions extends OpenBoxIdentityOptions {
   apiKey: string;
@@ -79,14 +80,9 @@ export class OpenBoxClient {
       0,
       Math.floor(options.evaluateRetryBaseDelayMs ?? 150)
     );
-    this.onApiError = options.onApiError ?? "fail_closed";
+    this.onApiError = options.onApiError ?? "fail_open";
     this.timeoutSeconds = this.config.timeoutSeconds;
     const transport = options.fetch ?? globalThis.fetch;
-    if (BaseOpenBoxClient.protectedEvaluationVersion !== 1) {
-      throw new Error(
-        "Upgrade the OpenBox TypeScript SDK for protected evaluations"
-      );
-    }
     this.#client = BaseOpenBoxClient.fromConfig(this.config, {
       fetchImpl: (input, init) => {
         // Retain Mastra's JSON content type for unsigned Core requests. The
@@ -127,17 +123,40 @@ export class OpenBoxClient {
         summarizeEvaluatePayload(normalized)
       );
     }
-    // The base client owns the immutable action, signing and retry deadline.
-    const result = await this.#client.evaluate(normalized as JsonValue);
-    if (
-      result.raw.verdict !== result.verdict ||
-      result.verdict === "constrain"
-    ) {
-      throw new GovernanceAPIError(
-        "Missing decision or unsupported governance constraint"
-      );
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const result = await this.#client.evaluate(normalized as JsonValue);
+        // Keep Mastra's null-on-outage API. Retry by making a new base call so
+        // each attempt prepares its own identity proof; never replay auth errors.
+        // Only a locally synthesized outage result has no raw response. A
+        // server verdict (including BLOCK) must survive its fallback flag.
+        if (result.fallbackUsed && Object.keys(result.raw).length === 0) {
+          if (
+            attempt < this.evaluateMaxRetries &&
+            isRetryableOutage(result.reason ?? "")
+          ) {
+            await this.#waitForRetry(attempt);
+            continue;
+          }
+          return null;
+        }
+        if (this.#debugEnabled) {
+          console.info("[openbox-sdk] evaluate.response", {
+            event_type: normalized.event_type,
+            verdict: result.verdict,
+            action: result.action
+          });
+        }
+        return GovernanceVerdictResponse.fromObject(result.raw);
+      } catch (error) {
+        if (
+          attempt >= this.evaluateMaxRetries ||
+          !isRetryableEvaluateError(error)
+        )
+          throw error;
+        await this.#waitForRetry(attempt);
+      }
     }
-    return GovernanceVerdictResponse.fromObject(result.raw);
   }
 
   public async pollApproval(
@@ -162,13 +181,19 @@ export class OpenBoxClient {
         expired: result?.expired
       });
     }
-    if (!result) return null;
-    return {
-      ...result.raw,
-      action: result.action ?? undefined,
-      verdict: result.verdict ?? undefined,
-      expired: result.expired
-    };
+    // Base checks expiry before recording raw; keep Mastra's passthrough shape.
+    return result ? (result.raw as ApprovalPollResponse) : null;
+  }
+
+  async #waitForRetry(attempt: number): Promise<void> {
+    const waitMs = this.evaluateRetryBaseDelayMs * 2 ** attempt;
+    if (this.#debugEnabled) {
+      console.warn("[openbox-sdk] evaluate.retry", {
+        attempt: attempt + 1,
+        wait_ms: waitMs
+      });
+    }
+    await delay(waitMs);
   }
 
   public identityMetadata(): ReturnType<BaseOpenBoxClient["identityMetadata"]> {
@@ -212,29 +237,51 @@ export class OpenBoxClient {
   }
 }
 
-/** Only the current poll action can authorize resumption. */
+/**
+ * Strict HITL approval-decision parsing (migration-notes.md "approval wire
+ * format" — base wins). Mirrors base's `ApprovalResult`-internal decision
+ * vocabulary: an explicit, closed set of accepted decision strings; anything
+ * outside it (garbled/unknown/missing) resolves to `null` (still pending) —
+ * NEVER an implicit ALLOW. Call sites previously used the lenient
+ * evaluate-path parser (`Verdict.fromString`, which defaults unknown -> ALLOW)
+ * for this human-approval trust boundary; that was too loose (an unrecognized
+ * decision string would silently approve).
+ */
+const APPROVAL_DECISION_VOCABULARY = new Set<string>([
+  "allow",
+  "constrain",
+  "require_approval",
+  "request_approval",
+  "block",
+  "halt",
+  "continue",
+  "stop"
+]);
+
 export function parseApprovalDecision(
-  approval: ApprovalPollResponse
+  approval: Pick<ApprovalPollResponse, "action" | "verdict">
 ): Verdict | null {
-  const action = approval.action;
-  if (
-    !action ||
-    !["allow", "block", "halt", "require_approval"].includes(action)
-  )
+  // Match base's `ApprovalResult.fromDict`: an empty/whitespace `action` is
+  // ABSENT, not present-but-blank — it must fall through to `verdict` rather
+  // than shadow it. `approval.action ?? approval.verdict` was wrong here
+  // because `??` only falls through on null/undefined, not on `""`, so
+  // `{action:"", verdict:"allow"}` resolved to `""` (pending) forever instead
+  // of reading the `verdict` fallback.
+  const action =
+    typeof approval.action === "string" && approval.action.trim().length > 0
+      ? approval.action
+      : undefined;
+  const raw = action !== undefined ? action : approval.verdict;
+
+  if (typeof raw !== "string" || !raw.trim()) {
     return null;
-  if (approval.verdict !== undefined && action !== approval.verdict)
-    return Verdict.BLOCK;
-  if (
-    action === "allow" &&
-    (approval.expired ||
-      !(
-        approval.approval_expiration_time &&
-        Date.parse(approval.approval_expiration_time) > Date.now()
-      ))
-  ) {
-    return Verdict.BLOCK;
   }
-  return Verdict.fromString(action);
+
+  const normalized = raw.trim().toLowerCase().replaceAll("-", "_");
+
+  return APPROVAL_DECISION_VOCABULARY.has(normalized)
+    ? Verdict.fromString(normalized)
+    : null;
 }
 
 function isOpenBoxDebugEnabled(): boolean {
@@ -483,4 +530,26 @@ function summarizeSpans(spans: unknown): {
       );
     })
   };
+}
+
+function isRetryableEvaluateError(error: unknown): boolean {
+  // Workload acquisition errors inherit OpenBoxAuthError, even for outages.
+  return (
+    !(error instanceof OpenBoxAuthError) &&
+    error instanceof GovernanceAPIError &&
+    isRetryableOutage(error.message)
+  );
+}
+
+function isRetryableOutage(message: string): boolean {
+  return (
+    /^Governance API unreachable:/.test(message) ||
+    /^Governance API error: HTTP (408|425|429|5\d\d)\b/.test(message)
+  );
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
