@@ -107,6 +107,9 @@ describe("evaluate: a 2xx that is not a verdict blocks under every policy", () =
     ["null", "null"],
     ["[]", "[]"],
     ["an unknown verdict", JSON.stringify({ verdict: "bogus" })],
+    ["a null verdict beside an action", JSON.stringify({ action: "allow", verdict: null })],
+    ["a blank verdict beside an action", JSON.stringify({ action: "allow", verdict: " " })],
+    ["a non-string verdict beside an action", JSON.stringify({ action: "allow", verdict: 3 })],
     ["a prototype key", JSON.stringify({ verdict: "constructor" })],
     ["a padded verdict", JSON.stringify({ verdict: " block" })],
     ["a non-JSON page", "<html>proxy login</html>"]

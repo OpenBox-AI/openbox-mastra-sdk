@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An evaluate response with a broken `verdict` (null, blank, not a string) blocks
+  even when a valid v1.0 `action` sits beside it. The action used to win, so a
+  corrupted BLOCK could run as ALLOW. `action` is read only when `verdict` is
+  absent (PROD-926).
 - A wrapped agent now enforces every entry verdict, in order, before it calls a
   model or a tool: `WorkflowStarted`, then the `user_input` signal (and the
   `resume` signal on resume). `require_approval` waits for the decision in

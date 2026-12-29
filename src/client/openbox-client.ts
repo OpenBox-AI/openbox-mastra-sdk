@@ -659,8 +659,9 @@ const KNOWN_DECISIONS = new Set([
 
 /**
  * True when `body` is a verdict the base parser reads as Core meant it: a JSON
- * object whose decision (a non-blank `verdict`, else `action`) is a known name.
- * Anything else would parse lenient as ALLOW.
+ * object whose decision is a known name. The v1.0 `action` counts only when the
+ * `verdict` key is absent: a broken verdict is never replaced by the action
+ * beside it. Anything else would parse lenient as ALLOW.
  *
  * ponytail: copy of `isVerdictBody` in OpenBox-AI/openbox-sdk-ts#9
  * (unreleased); the base client does this check itself once it is the
@@ -669,9 +670,7 @@ const KNOWN_DECISIONS = new Set([
 function isVerdictBody(body: unknown): boolean {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return false;
   const record = body as Record<string, unknown>;
-  const verdict = record.verdict;
-  const decision =
-    typeof verdict === "string" && verdict.trim() ? verdict : record.action;
+  const decision = "verdict" in record ? record.verdict : record.action;
   return (
     typeof decision === "string" &&
     KNOWN_DECISIONS.has(decision.toLowerCase().replace(/-/g, "_"))
