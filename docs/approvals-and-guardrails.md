@@ -131,7 +131,7 @@ While polling approval status:
 
 ## Approval After An Activity Ran
 
-Only `ActivityStarted` can gate an activity. If `ActivityCompleted` returns `require_approval`, the tool or step has already run, so the SDK logs a warning, keeps the output and continues. It does not suspend or wait. This matches the other OpenBox SDKs.
+Only `ActivityStarted` can gate an activity. If `ActivityCompleted` returns `require_approval`, the tool or step has already run, so the SDK logs a warning, keeps the output and continues. It does not suspend or wait.
 
 To put a tool or step behind a human approval, match the rule on `event_type == "ActivityStarted"`.
 

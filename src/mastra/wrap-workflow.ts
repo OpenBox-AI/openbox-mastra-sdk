@@ -142,15 +142,15 @@ function wrapRun(
     return run;
   }
 
-  Object.defineProperty(baseRun, OPENBOX_WRAPPED_RUN, {
-    enumerable: false,
-    value: true
-  });
-
   const originalStart = run.start.bind(run);
   const originalResume = run.resume.bind(run);
   const originalStream = run.stream.bind(run);
   const originalResumeStream = run.resumeStream.bind(run);
+
+  Object.defineProperty(baseRun, OPENBOX_WRAPPED_RUN, {
+    enumerable: false,
+    value: true
+  });
 
   baseRun.start = (async (...args: Parameters<typeof run.start>) => {
     const [startArgs] = args;

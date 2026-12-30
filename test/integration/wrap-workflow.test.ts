@@ -117,7 +117,7 @@ describe("wrapWorkflow", () => {
     });
   });
 
-  it("reports a run once when createRun is called again with the same runId", async () => {
+  it.each(["start", "stream"] as const)("reports a run once when createRun is called again with the same runId (%s)", async method => {
     const server = await startOpenBoxServer({
       evaluate() {
         return { verdict: "allow" };
@@ -156,16 +156,22 @@ describe("wrapWorkflow", () => {
     // Mastra's server creates the run first, then looks it up again by id to start it.
     const created = await mastra.getWorkflow("cachedRun").createRun();
     const run = await mastra.getWorkflow("cachedRun").createRun({ runId: created.runId });
-    const result = await run.start({ inputData: { value: "hello" } });
-
-    await server.close();
-
-    expect(result.status).toBe("success");
-    expect(
+    const input = { inputData: { value: "hello" } };
+    if (method === "start") {
+      expect((await run.start(input)).status).toBe("success");
+    } else {
+      run.stream(input);
+    }
+    const events = () =>
       server.requests
         .filter(request => request.pathname === "/api/v1/governance/evaluate")
-        .map(request => request.body.event_type)
-    ).toEqual(["WorkflowStarted", "ActivityStarted", "ActivityCompleted", "WorkflowCompleted"]);
+        .map(request => request.body.event_type);
+
+    // A stream reports the end of its workflow in the background.
+    await vi.waitFor(() => expect(events()).toContain("WorkflowCompleted"));
+    await server.close();
+
+    expect(events()).toEqual(["WorkflowStarted", "ActivityStarted", "ActivityCompleted", "WorkflowCompleted"]);
   });
 
   it("attaches inherited and step-level metadata to governed workflow events", async () => {
@@ -369,7 +375,8 @@ describe("wrapWorkflow", () => {
         approval: workflow
       }
     });
-    const run = await mastra.getWorkflow("approval").createRun();
+    const created = await mastra.getWorkflow("approval").createRun();
+    const run = await mastra.getWorkflow("approval").createRun({ runId: created.runId });
     const firstResult = await run.start({
       inputData: {
         value: "hello"
