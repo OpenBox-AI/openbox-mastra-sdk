@@ -139,7 +139,17 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
     options: MastraApprovalWaitOptions = {},
     expiresAt?: string | null
   ): Promise<ApprovalPollResponse> {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
+    const pendingError = () =>
+      new ApprovalPendingError(
+        `Approval for activity ${activityId} is still pending on the OpenBox ` +
+          `platform after ${Math.round(performance.now() - startedAt)} ms ` +
+          (options.timeoutMs !== undefined
+            ? "(the client-side wait limit)"
+            : "(Core reported no approval expiry)") +
+          "; failing closed, the operation did not run." +
+          (pendingReason ? ` Reason: ${pendingReason}` : "")
+      );
     const maxPollIntervalMs = options.maxPollIntervalMs ?? DEFAULT_MAX_POLL_INTERVAL_MS;
     const backoffMultiplier = options.backoffMultiplier ?? DEFAULT_BACKOFF_MULTIPLIER;
     let pollIntervalMs = options.initialPollIntervalMs ?? DEFAULT_INITIAL_POLL_INTERVAL_MS;
@@ -153,17 +163,23 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
           : undefined);
       const limitAt = limitMs === undefined ? Infinity : startedAt + limitMs;
 
-      // Wake for the next poll, or exactly at the expiry or the limit.
+      // Only the caller's limit is monotonic. Core's expiry is wall-clock time.
       await delay(
-        Math.min(Date.now() + pollIntervalMs, limitAt, expiresAtMs ?? Infinity) -
-          Date.now()
+        Math.ceil(
+          Math.min(
+            pollIntervalMs,
+            limitAt - performance.now(),
+            (expiresAtMs ?? Infinity) - Date.now()
+          )
+        )
       );
 
-      const approval = await this.#client.pollApproval({
-        activityId,
-        runId,
-        workflowId
-      });
+      const approval = await pollBeforeDeadline(
+        signal =>
+          this.#client.pollApproval({ activityId, runId, workflowId }, signal),
+        limitAt,
+        pendingError
+      );
 
       if (approval) {
         const verdict = parseApprovalDecision(approval);
@@ -193,23 +209,47 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
         throw new ApprovalExpiredError(`Approval expired for activity ${activityId}`);
       }
 
-      if (Date.now() >= limitAt) {
-        throw new ApprovalPendingError(
-          `Approval for activity ${activityId} is still pending on the OpenBox ` +
-            `platform after ${Math.round(Date.now() - startedAt)} ms ` +
-            (options.timeoutMs !== undefined
-              ? "(the client-side wait limit)"
-              : "(Core reported no approval expiry)") +
-            "; failing closed, the operation did not run." +
-            (pendingReason ? ` Reason: ${pendingReason}` : "")
-        );
-      }
-
       pollIntervalMs = Math.min(
         maxPollIntervalMs,
         Math.ceil(pollIntervalMs * backoffMultiplier)
       );
     }
+  }
+}
+
+async function pollBeforeDeadline(
+  poll: (signal?: AbortSignal) => Promise<ApprovalPollResponse | null>,
+  limitAt: number,
+  pendingError: () => ApprovalPendingError
+): Promise<ApprovalPollResponse | null> {
+  if (limitAt === Infinity) return poll();
+  const remaining = limitAt - performance.now();
+  if (remaining <= 0) throw pendingError();
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    function schedule(ms: number) {
+      // Node truncates fractional delays and overflows above 2^31 - 1 ms.
+      timer = setTimeout(() => {
+        const left = limitAt - performance.now();
+        if (left > 0) {
+          schedule(left);
+          return;
+        }
+        reject(pendingError());
+        controller.abort();
+      }, Math.min(Math.ceil(ms), 2_147_483_647));
+    }
+    schedule(remaining);
+  });
+  try {
+    const response = await Promise.race([poll(controller.signal), timeout]);
+    // A blocked event loop can deliver the response before a due timer.
+    if (performance.now() >= limitAt) throw pendingError();
+    return response;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

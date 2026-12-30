@@ -131,6 +131,73 @@ describe("inline approval wait: the approval's own lifetime (fake clock)", () =>
     );
   });
 
+  it("does not start a poll at the caller deadline", async () => {
+    const { adapter, pollApproval } = adapterWithPolls(() => ({
+      verdict: "allow"
+    }));
+    const outcome = adapter
+      .waitForApproval(
+        "wf",
+        "run",
+        "act",
+        "review",
+        { timeoutMs: 20 },
+        isoIn(MINUTE)
+      )
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(20);
+    await expect(outcome).resolves.toBeInstanceOf(ApprovalPendingError);
+    expect(pollApproval).not.toHaveBeenCalled();
+  });
+
+  it("stops waiting for an in-flight poll and aborts it at the limit", async () => {
+    const pollApproval = vi.fn(
+      (_payload: unknown, _signal?: AbortSignal) =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ verdict: "allow" }), 100)
+        )
+    );
+    const adapter = new MastraFrameworkAdapter({
+      client: { pollApproval } as unknown as OpenBoxClient
+    });
+    const outcome = adapter
+      .waitForApproval(
+        "wf",
+        "run",
+        "act",
+        "review",
+        { initialPollIntervalMs: 1, timeoutMs: 20 },
+        isoIn(MINUTE)
+      )
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(pollApproval.mock.calls[0]?.[1]?.aborted).toBe(true);
+    await expect(outcome).resolves.toBeInstanceOf(ApprovalPendingError);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(pollApproval).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a late ALLOW even when the timer has not fired yet", async () => {
+    const clock = vi.spyOn(performance, "now");
+    const { adapter } = adapterWithPolls(() => {
+      clock.mockReturnValue(25);
+      return { verdict: "allow" };
+    });
+    const outcome = adapter
+      .waitForApproval(
+        "wf",
+        "run",
+        "act",
+        "review",
+        { initialPollIntervalMs: 1, timeoutMs: 20 },
+        isoIn(MINUTE)
+      )
+      .catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1);
+    clock.mockRestore();
+    await expect(outcome).resolves.toBeInstanceOf(ApprovalPendingError);
+  });
+
   it("uses the fixed cap only when Core reported no expiry", async () => {
     const { adapter } = adapterWithPolls(() => ({
       verdict: "require_approval"

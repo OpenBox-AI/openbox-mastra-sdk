@@ -225,7 +225,8 @@ export class OpenBoxClient {
   }
 
   public async pollApproval(
-    payload: ApprovalPollRequest
+    payload: ApprovalPollRequest,
+    signal?: AbortSignal
   ): Promise<ApprovalPollResponse | null> {
     if (this.#debugEnabled) {
       console.info("[openbox-sdk] approval.request", {
@@ -241,7 +242,8 @@ export class OpenBoxClient {
         this.#client.pollApproval(
           payload.workflowId,
           payload.runId,
-          payload.activityId
+          payload.activityId,
+          signal
         )
       );
     } catch (error) {
