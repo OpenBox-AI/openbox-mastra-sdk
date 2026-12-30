@@ -33,7 +33,7 @@ export {
   mapSigningError
 } from "@openbox-ai/openbox-sdk";
 
-import { OpenBoxError } from "@openbox-ai/openbox-sdk";
+import { GovernanceBlockedError, OpenBoxError } from "@openbox-ai/openbox-sdk";
 
 /**
  * Raised while a HITL approval is still outstanding (no base equivalent).
@@ -41,6 +41,49 @@ import { OpenBoxError } from "@openbox-ai/openbox-sdk";
  * instead of failing the operation outright.
  */
 export class ApprovalPendingError extends OpenBoxError {}
+
+/**
+ * Raised when OpenBox Core deliberately refuses a governance request: HTTP
+ * 402, or any error body with `refusal: true` (e.g. `EVALUATION_CAP_REACHED`,
+ * `LICENSE_INVALID`). A refusal is not an outage: it always blocks, is never
+ * retried, and `onApiError` does not apply. A 401/403 keeps the base SDK's
+ * auth error class and is treated the same way.
+ *
+ * ponytail: local copy of the base SDK's `GovernanceRefusalError`
+ * (OpenBox-AI/openbox-sdk-ts#9, unreleased); delete it and re-export base's
+ * once the dependency is bumped to that release.
+ */
+export class GovernanceRefusalError extends GovernanceBlockedError {
+  readonly httpStatus: number;
+  readonly refusalReason: string | null;
+  readonly upgradeUrl: string | null;
+
+  constructor(
+    message: string,
+    options: {
+      httpStatus: number;
+      refusalReason?: string | null;
+      upgradeUrl?: string | null;
+      cause?: unknown;
+    }
+  ) {
+    const refusalReason = options.refusalReason ?? null;
+    const upgradeUrl = options.upgradeUrl ?? null;
+    const detail = refusalReason
+      ? `HTTP ${options.httpStatus}, ${refusalReason}`
+      : `HTTP ${options.httpStatus}`;
+    super(
+      "halt",
+      `OpenBox Core refused the request (${detail}): ${message}` +
+        (upgradeUrl ? ` Upgrade: ${upgradeUrl}` : ""),
+      upgradeUrl ?? ""
+    );
+    this.httpStatus = options.httpStatus;
+    this.refusalReason = refusalReason;
+    this.upgradeUrl = upgradeUrl;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
 
 export type {
   WorkloadAuthStage,

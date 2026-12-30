@@ -26,6 +26,7 @@ The SDK parses configuration through `parseOpenBoxConfig()` and `withOpenBox()`.
 | --- | --- | --- | --- |
 | `apiUrl` | `string` | required | point the SDK at OpenBox Core |
 | `apiKey` | `string` | required | authenticate evaluate and approval calls |
+| `approvalMaxWaitMs` | `number` | unset | hard limit on an inline approval wait; unset waits until Core decides or the approval expires (see Human Approval Behavior) |
 | `agentDid` | `string` | unset | identify the agent for DID-signed OpenBox requests |
 | `agentPrivateKey` | `string` | unset | sign OpenBox requests for agents with signing required |
 | `evaluateMaxRetries` | `number` | `2` | retry transient evaluate failures |
@@ -63,6 +64,7 @@ These environment variables are read during config parsing:
 | `OPENBOX_API_KEY` | OpenBox API key | required |
 | `OPENBOX_AGENT_DID` | DID assigned to this OpenBox agent | unset |
 | `OPENBOX_AGENT_PRIVATE_KEY` | base64 raw Ed25519 seed returned by OpenBox during registration or rotation | unset |
+| `OPENBOX_APPROVAL_MAX_WAIT_MS` | hard limit on an inline approval wait, in milliseconds | unset |
 | `OPENBOX_EVALUATE_MAX_RETRIES` | evaluate retry count | `2` |
 | `OPENBOX_EVALUATE_RETRY_BASE_DELAY_MS` | evaluate retry base delay in milliseconds | `150` |
 | `OPENBOX_GOVERNANCE_TIMEOUT` | OpenBox API timeout in seconds; when unset, the base SDK's `OPENBOX_MASTRA_TIMEOUT_SECONDS` / `OPENBOX_TIMEOUT_SECONDS` apply | `30` |
@@ -201,12 +203,29 @@ If you skip `agent_output`, you also suppress the main signal path used for agen
 
 ## `onApiError`
 
-`onApiError` controls ordinary Core network/5xx outages. Authentication and
-workload-acquisition errors always throw at enforcing gates, including approval
-polling, under either policy. A rejected workload request is never replayed; its
-token is invalidated and the next operation must acquire a fresh one. v3
-redirects and non-retryable 4xx contract errors also always throw. Completion
-telemetry remains best effort and cannot reopen a blocked gate.
+`onApiError` controls ordinary Core outages (timeouts, network errors, 5xx)
+and request errors (other 4xx). Any error the client throws at an enforcing
+gate blocks it under either policy, including approval polling: authentication
+and signing errors, workload acquisition, an Okta identity bootstrap that fails
+or is refused, a Core refusal, and a 2xx answer without a known verdict (an
+empty or non-JSON body, an unknown verdict name). A rejected workload request
+is never replayed; its token is invalidated and the next operation must acquire
+a fresh one. v3 redirects and non-retryable 4xx contract errors also always
+throw. Completion telemetry remains best effort and cannot reopen a blocked
+gate.
+
+A deliberate Core refusal (HTTP 401, 402 or 403, or a body with
+`refusal: true`, for example `EVALUATION_CAP_REACHED`) is not an outage. It
+blocks every enforcing gate under either policy, is never retried, and ends an
+approval wait. A 402 or `refusal: true` raises `GovernanceRefusalError` with
+Core's message, `refusalReason`, `httpStatus` and `upgradeUrl`; a 401/403 keeps
+the base SDK's auth error class.
+
+Outages are retried up to `evaluateMaxRetries` times, but only inside
+`governanceTimeout`: the first attempt gets the whole timeout, counted from its
+request (identity setup such as a token fetch never shortens it), and a retry
+only gets what a fast failure (a reset, a 5xx) left of it. A request error
+(another 4xx, including 408, 425 and 429) is not retried.
 
 ### `fail_open`
 
@@ -217,6 +236,7 @@ Behavior:
 - retryable OpenBox failures are retried first
 - once retries are exhausted, execution usually continues
 - no live verdict is enforced for the failed request
+- every fail-open is logged at ERROR (`OpenBox governance unavailable — ... allowed without policy evaluation (fail_open): ...`)
 
 ### `fail_closed`
 
@@ -236,12 +256,15 @@ When `hitlEnabled` is `true`:
 
 - workflow-backed tools and steps can suspend through Mastra workflow resume paths
 - non-workflow activity execution falls back to inline approval polling
+- agent, workflow and standalone-tool entries wait inline for an approval before they run
 - agent runs poll approval state when resuming governed flows
+- an inline wait lasts until Core decides or the approval's `approval_expiration_time`; `approvalMaxWaitMs` adds an optional hard limit that fails closed (`ApprovalPendingError`), and a 5-minute cap applies only when Core reports no expiry
 
 When `hitlEnabled` is `false`:
 
 - the SDK does not run approval suspension or inline approval polling
 - verdict handling still occurs, but approval-specific runtime behavior is disabled
+- a `require_approval` on an entry (agent, workflow or standalone tool) or on a tool's or step's `ActivityStarted` stops it with `ApprovalPendingError` instead of running it
 
 ## Telemetry Options For Manual Wiring
 

@@ -25,7 +25,11 @@
 import type { ActivityContext, EvaluationResult } from "@openbox-ai/openbox-sdk";
 import type { FrameworkAdapter } from "@openbox-ai/openbox-sdk/adapters";
 
-import { parseApprovalDecision, type OpenBoxClient } from "../client/index.js";
+import {
+  parseApprovalDecision,
+  type ApprovalPollResponse,
+  type OpenBoxClient
+} from "../client/index.js";
 import {
   ApprovalExpiredError,
   ApprovalPendingError,
@@ -38,7 +42,18 @@ export interface MastraApprovalWaitOptions {
   backoffMultiplier?: number;
   initialPollIntervalMs?: number;
   maxPollIntervalMs?: number;
-  timeoutMs?: number;
+  /**
+   * Hard client-side limit (ms). When it runs out while Core still reports the
+   * approval pending, the wait fails closed with `ApprovalPendingError`.
+   * Unset: wait until Core decides or the approval expires.
+   */
+  timeoutMs?: number | undefined;
+  /**
+   * Limit (ms) used only when no hard limit is set and Core reported no
+   * `approval_expiration_time`, so an approval with no known lifetime cannot
+   * hang the run. Default 300 000.
+   */
+  fallbackTimeoutMs?: number | undefined;
 }
 
 export interface MastraFrameworkAdapterOptions {
@@ -47,7 +62,7 @@ export interface MastraFrameworkAdapterOptions {
   client: OpenBoxClient;
 }
 
-const DEFAULT_TIMEOUT_MS = 300_000;
+const DEFAULT_FALLBACK_TIMEOUT_MS = 300_000;
 const DEFAULT_INITIAL_POLL_INTERVAL_MS = 2_500;
 const DEFAULT_MAX_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_BACKOFF_MULTIPLIER = 2;
@@ -78,7 +93,8 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
       runId,
       activityId,
       result.reason ?? undefined,
-      this.#approvalWaitOptions
+      this.#approvalWaitOptions,
+      result.approvalExpirationTime
     );
   }
 
@@ -104,59 +120,93 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
   }
 
   /**
-   * Poll until the approval is decided (allow-shaped -> resolve; rejected ->
-   * `ApprovalRejectedError`; expired -> `ApprovalExpiredError`) or the wait
-   * budget is exhausted (`ApprovalPendingError`). Uses strict decision
-   * parsing (`parseApprovalDecision`) at this human-approval trust boundary.
+   * Poll until Core decides (allow-shaped -> resolve with Core's answer; rejected ->
+   * `ApprovalRejectedError`) or the approval expires (`ApprovalExpiredError`).
+   * The approval's lifetime is Core's: `expiresAt` (the verdict's
+   * `approval_expiration_time`, updated by every poll that carries one). Once
+   * it has passed with no terminal answer (polls failing or silent), the
+   * approval is expired, never allowed. A client-side limit — the caller's
+   * `timeoutMs`, else `fallbackTimeoutMs` when Core gave no expiry — fails
+   * closed with `ApprovalPendingError`: the approval is still pending and the
+   * operation does not run. Strict decision parsing (`parseApprovalDecision`)
+   * at this human-approval trust boundary.
    */
   public async waitForApproval(
     workflowId: string,
     runId: string,
     activityId: string,
     pendingReason?: string,
-    options: MastraApprovalWaitOptions = {}
-  ): Promise<void> {
-    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    options: MastraApprovalWaitOptions = {},
+    expiresAt?: string | null
+  ): Promise<ApprovalPollResponse> {
+    const startedAt = performance.now();
+    const pendingError = () =>
+      new ApprovalPendingError(
+        `Approval for activity ${activityId} is still pending on the OpenBox ` +
+          `platform after ${Math.round(performance.now() - startedAt)} ms ` +
+          (options.timeoutMs !== undefined
+            ? "(the client-side wait limit)"
+            : "(Core reported no approval expiry)") +
+          "; failing closed, the operation did not run." +
+          (pendingReason ? ` Reason: ${pendingReason}` : "")
+      );
     const maxPollIntervalMs = options.maxPollIntervalMs ?? DEFAULT_MAX_POLL_INTERVAL_MS;
     const backoffMultiplier = options.backoffMultiplier ?? DEFAULT_BACKOFF_MULTIPLIER;
     let pollIntervalMs = options.initialPollIntervalMs ?? DEFAULT_INITIAL_POLL_INTERVAL_MS;
-    const timeoutAt = Date.now() + timeoutMs;
+    let expiresAtMs = parseApprovalExpiration(expiresAt);
 
-    while (Date.now() < timeoutAt) {
-      await delay(pollIntervalMs);
+    for (;;) {
+      const limitMs =
+        options.timeoutMs ??
+        (expiresAtMs === null
+          ? (options.fallbackTimeoutMs ?? DEFAULT_FALLBACK_TIMEOUT_MS)
+          : undefined);
+      const limitAt = limitMs === undefined ? Infinity : startedAt + limitMs;
 
-      if (Date.now() >= timeoutAt) {
-        break;
+      // Only the caller's limit is monotonic. Core's expiry is wall-clock time.
+      await delay(
+        Math.ceil(
+          Math.min(
+            pollIntervalMs,
+            limitAt - performance.now(),
+            (expiresAtMs ?? Infinity) - Date.now()
+          )
+        )
+      );
+
+      const approval = await pollBeforeDeadline(
+        signal =>
+          this.#client.pollApproval({ activityId, runId, workflowId }, signal),
+        limitAt,
+        pendingError
+      );
+
+      if (approval) {
+        const verdict = parseApprovalDecision(approval);
+
+        // Decision first: an approval granted before its expiry is still
+        // approved when the poll that reads it lands after the expiry (the
+        // base SDK flags `expired` from the local clock alone).
+        if (verdict === Verdict.ALLOW) {
+          return approval;
+        }
+
+        if (approval.expired) {
+          throw new ApprovalExpiredError(`Approval expired for activity ${activityId}`);
+        }
+
+        if (verdict !== null && Verdict.shouldStop(verdict)) {
+          throw new ApprovalRejectedError(
+            `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
+          );
+        }
+
+        expiresAtMs =
+          parseApprovalExpiration(approval.approval_expiration_time) ?? expiresAtMs;
       }
 
-      const approval = await this.#client.pollApproval({
-        activityId,
-        runId,
-        workflowId
-      });
-
-      if (!approval) {
-        pollIntervalMs = Math.min(
-          maxPollIntervalMs,
-          Math.ceil(pollIntervalMs * backoffMultiplier)
-        );
-        continue;
-      }
-
-      if (approval.expired) {
+      if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
         throw new ApprovalExpiredError(`Approval expired for activity ${activityId}`);
-      }
-
-      const verdict = parseApprovalDecision(approval);
-
-      if (verdict === Verdict.ALLOW) {
-        return;
-      }
-
-      if (verdict !== null && Verdict.shouldStop(verdict)) {
-        throw new ApprovalRejectedError(
-          `Activity rejected: ${String(approval.reason ?? "Activity rejected")}`
-        );
       }
 
       pollIntervalMs = Math.min(
@@ -164,11 +214,67 @@ export class MastraFrameworkAdapter implements FrameworkAdapter {
         Math.ceil(pollIntervalMs * backoffMultiplier)
       );
     }
-
-    throw new ApprovalPendingError(
-      pendingReason ?? `Awaiting approval for activity ${activityId}`
-    );
   }
+}
+
+async function pollBeforeDeadline(
+  poll: (signal?: AbortSignal) => Promise<ApprovalPollResponse | null>,
+  limitAt: number,
+  pendingError: () => ApprovalPendingError
+): Promise<ApprovalPollResponse | null> {
+  if (limitAt === Infinity) return poll();
+  const remaining = limitAt - performance.now();
+  if (remaining <= 0) throw pendingError();
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    function schedule(ms: number) {
+      // Node truncates fractional delays and overflows above 2^31 - 1 ms.
+      timer = setTimeout(() => {
+        const left = limitAt - performance.now();
+        if (left > 0) {
+          schedule(left);
+          return;
+        }
+        reject(pendingError());
+        controller.abort();
+      }, Math.min(Math.ceil(ms), 2_147_483_647));
+    }
+    schedule(remaining);
+  });
+  try {
+    const response = await Promise.race([poll(controller.signal), timeout]);
+    // A blocked event loop can deliver the response before a due timer.
+    if (performance.now() >= limitAt) throw pendingError();
+    return response;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Core's `approval_expiration_time` as epoch ms, or null when absent or
+ * unparseable. Accepts ISO `Z`/offset and the space-separated DB form; a
+ * zone-less time is UTC.
+ *
+ * ponytail: copy of the base SDK's `parseApprovalExpiration`
+ * (OpenBox-AI/openbox-sdk-ts#9, unreleased); import it once that release is
+ * the dependency.
+ */
+function parseApprovalExpiration(raw: unknown): number | null {
+  if (typeof raw !== "string" || !raw) {
+    return null;
+  }
+
+  let normalized = raw.replace("Z", "+00:00").replace(" ", "T");
+
+  if (!/[+-]\d{2}:?\d{2}$/.test(normalized)) {
+    normalized += "+00:00";
+  }
+
+  const ms = new Date(normalized).getTime();
+  return Number.isNaN(ms) ? null : ms;
 }
 
 function readRawString(raw: Readonly<Record<string, unknown>>, key: string): string {
